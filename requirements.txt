@@ -8,3 +8,4 @@ mlflow
 pyyaml
 tqdm
 scipy
+openpyxl
