@@ -22,6 +22,7 @@ import numpy as np
 import pandas as pd
 from src.autopilot.target import (
     ID_NAME,
+    class_labels_as_strings,
     detect_target,
     detect_task_type,
 )
@@ -475,9 +476,6 @@ def inspect_dataset(
     if target_result.reason != "chosen by user":
         warn.append(f"Target was guessed as {target!r} ({target_reason}). Pass target= to override.")
     tinfo = infos[target]
-    if tinfo.kind in {"empty", "constant"}:
-        raise ValueError(f"Target {target!r} is {tinfo.kind}; it cannot be predicted.")
-
     task_result = detect_task_type(df[target], user_task=task, column_kind=tinfo.kind)
     task = task_result.task_type
     task_reason = task_result.reason
@@ -501,7 +499,7 @@ def inspect_dataset(
         if abs(skew) > 2:
             warn.append(f"Target is highly skewed (skewness {skew:.1f}); a log transform may help.")
     else:
-        vc = y_known.astype(str).value_counts()
+        vc = class_labels_as_strings(y_known).value_counts()
         if task == "binary" and len(vc) != 2:
             raise ValueError(f"task='binary' but the target has {len(vc)} classes.")
         target_summary = {"n_classes": int(len(vc)), "counts": {str(k): int(v) for k, v in vc.items()}}
@@ -580,6 +578,20 @@ def inspect_dataset(
     n_eff = len(df) - missing_target - duplicate_rows
     if n_eff < 100:
         warn.append(f"Only about {n_eff} usable rows; results will be noisy.")
+
+    def warning_priority(message: str) -> tuple[int, float]:
+        lowered = message.lower()
+        if "leakage" in lowered or "predicts the target almost perfectly" in lowered:
+            return 0, 0.0
+        if "missing" in lowered and "%" in lowered:
+            percentage = float(re.search(r"(\d+(?:\.\d+)?)%", message).group(1))
+            if percentage >= 30:
+                return 1, -percentage
+        if "duplicate" in lowered:
+            return 2, 0.0
+        return 3, 0.0
+
+    warn.sort(key=warning_priority)
 
     from src.autopilot.quality import build_quality_report
 

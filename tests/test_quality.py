@@ -173,3 +173,85 @@ def test_large_dataset_outlier_checks_use_fixed_seed_sample() -> None:
     assert report.outliers_by_column["measurement"]["count"] == expected_count
     assert any("fixed-seed random sample" in warning for warning in report.warnings)
     assert "seed 0" in report.to_text()
+
+
+def test_outlier_warnings_are_summarized_and_severe_columns_are_individual() -> None:
+    base = np.linspace(-1.0, 1.0, 97)
+    frame_data = {
+        f"mild_{index}": np.concatenate([base, np.full(5, 100.0)])
+        for index in range(27)
+    }
+    frame_data["severe"] = np.concatenate([base[:96], np.full(6, 100.0)])
+    frame_data["target"] = ["no", "yes"] * 51
+    report = build_quality_report(pd.DataFrame(frame_data), "target", "binary")
+
+    mild_warnings = [warning for warning in report.warnings if "Mild outliers in" in warning]
+    assert len(mild_warnings) == 1
+    assert "27 columns" in mild_warnings[0]
+    assert "max 4.9%" in mild_warnings[0]
+    assert any("Column 'severe'" in warning for warning in report.warnings)
+    assert not any("Column 'mild_" in warning for warning in report.warnings)
+
+
+def test_quality_report_lists_id_and_free_text_columns_as_information() -> None:
+    frame = pd.DataFrame(
+        {
+            "customer_id": [
+                f"Customer account identifier reference number {index}"
+                for index in range(30)
+            ],
+            "notes": [
+                f"Customer feedback about their recent account service {index}."
+                for index in range(30)
+            ],
+            "target": ["no", "yes"] * 15,
+        }
+    )
+
+    report = build_quality_report(frame, "target", "binary")
+
+    assert report.id_like_columns == ["customer_id"]
+    assert "customer_id" not in report.free_text_columns
+    assert report.free_text_columns == ["notes"]
+    assert "ID-like columns: customer_id" in report.to_text()
+    assert "Free-text columns: notes" in report.to_text()
+    assert "Free-text columns: customer_id" not in report.to_text()
+    assert not any("customer_id" in warning or "notes" in warning for warning in report.warnings)
+
+
+def test_float_classification_labels_are_rendered_as_integers() -> None:
+    frame = pd.DataFrame(
+        {
+            "feature": np.arange(13),
+            "target": [0.0, 1.0] * 6 + [np.nan],
+        }
+    )
+
+    from src.autopilot import inspect_dataset
+
+    report = inspect_dataset(frame)
+
+    assert report.target_summary["counts"] == {"0": 6, "1": 6}
+    assert report.quality_report.class_counts == {"0": 6, "1": 6}
+
+
+def test_inspection_warnings_prioritize_leakage_missingness_then_duplicates() -> None:
+    rng = np.random.default_rng(17)
+    frame = pd.DataFrame(
+        {
+            "feature": rng.normal(size=40),
+            "missing_feature": [np.nan] * 16 + list(rng.normal(size=24)),
+            "leaky": ["yes", "no"] * 20,
+            "target": ["yes", "no"] * 20,
+        }
+    )
+    frame = pd.concat([frame, frame.iloc[[0]]], ignore_index=True)
+
+    from src.autopilot import inspect_dataset
+
+    report = inspect_dataset(frame)
+    leakage_index = next(i for i, warning in enumerate(report.warnings) if "leakage" in warning)
+    missing_index = next(i for i, warning in enumerate(report.warnings) if "missing" in warning.lower())
+    duplicate_index = next(i for i, warning in enumerate(report.warnings) if "duplicate" in warning.lower())
+
+    assert leakage_index < missing_index < duplicate_index

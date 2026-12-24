@@ -33,6 +33,60 @@ def test_detect_binary_target_by_name_not_position() -> None:
     assert all(item.reasons for item in detected.alternatives)
 
 
+def test_constant_named_target_is_selected_then_rejected_clearly() -> None:
+    frame = pd.DataFrame(
+        {
+            "feature": np.linspace(0.0, 1.0, 30),
+            "target": ["only class"] * 30,
+        }
+    )
+
+    detected = detect_target(frame)
+
+    assert detected.target == "target"
+    with pytest.raises(
+        ValueError,
+        match=r"Target 'target' has only one class; cannot train\.",
+    ):
+        inspect_dataset(frame)
+
+
+def test_target_likeness_prefers_unhinted_class_and_ranks_alternatives() -> None:
+    from sklearn.datasets import load_wine
+
+    wine = load_wine(as_frame=True)
+    frame = wine.frame.rename(columns={"target": "cultivar"})
+    columns = list(frame.columns)
+    columns.remove("cultivar")
+    frame = frame[columns[:5] + ["cultivar"] + columns[5:]]
+
+    detected = detect_target(frame)
+    explicit = detect_target(frame, user_target="proline")
+
+    assert detected.target == "cultivar"
+    assert detected.confidence_level == "low"
+    assert detected.needs_confirmation is True
+    cultivar = next(item for item in explicit.alternatives if item.column == "cultivar")
+    assert cultivar.score > 0
+    assert explicit.confidence_level == "high"
+    assert explicit.needs_confirmation is False
+
+
+def test_close_target_scores_require_confirmation() -> None:
+    frame = pd.DataFrame(
+        {
+            "feature": [1, 2, 3, 4],
+            "outcome": ["a", "b", "a", "b"],
+            "label": ["x", "y", "x", "y"],
+        }
+    )
+
+    detected = detect_target(frame)
+
+    assert detected.confidence_level == "medium"
+    assert detected.needs_confirmation is True
+
+
 def test_legacy_detection_wrappers_keep_tuple_returns() -> None:
     frame = pd.DataFrame(
         {
@@ -124,7 +178,7 @@ def test_missing_target_warns_and_prepare_xy_drops_rows() -> None:
 
 
 def test_single_class_target_raises_clear_error() -> None:
-    with pytest.raises(ValueError, match="only one distinct value"):
+    with pytest.raises(ValueError, match="only one class; cannot train"):
         detect_task_type(pd.Series(["same", "same"], name="target"))
 
 

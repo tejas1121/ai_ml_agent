@@ -2,14 +2,15 @@
 
 ## Summary
 
-- Full pytest suite: **48 passed, 8 subtests passed**.
-- Script checks: `scripts/test_autopilot.py` **6/6 passed**;
-  `scripts/test_batch.py` **6 passed**; `scripts/test_memory.py` **13 passed**.
+- Full pytest suite: **55 passed, 8 subtests passed**.
+- `scripts/test_autopilot.py`: **6/6 passed**.
 - End-to-end verifier: **12/12 cases matched**, with no unexpected crashes.
 - California housing was skipped because it is not in the local scikit-learn
   cache. The empty CSV was rejected as expected because it has no rows.
-- No AutoPilot feature bugs were found. No feature code was changed during this
-  verification step.
+- Regression tests now cover named constant targets, target-likeness and
+  confirmation, outlier warning aggregation/severity, integer class labels,
+  warning priority, and ID/free-text quality information.
+- No v1 code or results were changed.
 
 ## End-to-end results
 
@@ -19,13 +20,13 @@ below summarizes column types by count to keep the notes readable.
 
 | dataset | expected target | detected target | expected task | detected task | leakage caught (yes/no) | crashed (yes/no) | notes |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| breast cancer (sklearn) | `target` | `target` | binary | binary | no | no | Types: 30 numeric, 1 boolean. 30 warnings. Cleaning passed (569 rows, 30 model features). Leading quality warnings: mean radius 14 IQR outliers (2.5%); mean texture 7 (1.2%); mean perimeter 13 (2.3%). |
-| credit-g (local OpenML cache) | `class` | `class` | binary | binary | no | no | Types: 7 numeric, 12 categorical, 1 boolean, 1 constant. 10 warnings. Cleaning passed (1,000 rows, 52 model features). Leading quality warnings: other_parties 91% missing; other_payment_plans 81%; own_telephone 60%. |
-| iris (sklearn) | `target` | `target` | multiclass | multiclass | no | no | Types: 5 numeric. 4 warnings. Cleaning passed (149 rows, 4 model features). Leading quality warnings: 1 exact duplicate row (0.7%); sepal width 4 IQR outliers (2.7%). |
-| wine (sklearn) | `target` | `target` | multiclass | multiclass | no | no | Types: 14 numeric. 8 warnings. Cleaning passed (178 rows, 13 model features). Leading quality warnings: malic_acid 3 IQR outliers (1.7%); ash 3 (1.7%); alcalinity_of_ash 4 (2.2%). |
-| diabetes regression (sklearn) | `target` | `target` | regression | regression | no | no | Types: 11 numeric. 8 warnings. Cleaning passed (442 rows, 10 model features). Leading quality warnings: bmi 3 IQR outliers (0.7%); s1 8 (1.8%); s2 7 (1.6%). |
+| breast cancer (sklearn) | `target` | `target` | binary | binary | no | no | Types: 30 numeric, 1 boolean. 7 warnings. Cleaning passed (569 rows, 30 model features). Leading quality warnings: radius error 38 IQR outliers (6.7%); perimeter error 38 (6.7%); area error 65 (11.4%). |
+| credit-g (local OpenML cache) | `class` | `class` | binary | binary | no | no | Types: 7 numeric, 12 categorical, 1 boolean, 1 constant. 9 warnings. Cleaning passed (1,000 rows, 52 model features). Leading quality warnings: other_parties 91% missing; other_payment_plans 81%; own_telephone 60%. |
+| iris (sklearn) | `target` | `target` | multiclass | multiclass | no | no | Types: 5 numeric. 4 warnings. Cleaning passed (149 rows, 4 model features). Leading quality warnings: 1 exact duplicate row (0.7%); mild outliers in 1 column (max 2.7%). |
+| wine (sklearn) | `target` | `target` | multiclass | multiclass | no | no | Types: 14 numeric. 2 warnings. Cleaning passed (178 rows, 13 model features). Mild outliers summarized in 7 columns (max 2.2%). |
+| diabetes regression (sklearn) | `target` | `target` | regression | regression | no | no | Types: 11 numeric. 2 warnings. Cleaning passed (442 rows, 10 model features). Mild outliers summarized in 7 columns (max 2.0%). |
 | California housing (sklearn) | `MedHouseVal` | not run | regression | not run | no | no | Skipped: dataset is absent from the offline cache; no download was attempted. |
-| messy synthetic CSV | `target` | `target` | binary | binary | yes (`leaky_copy`) | no | Types: 1 numeric, 1 categorical, 1 constant, 1 ID, 1 datetime, 1 text, 1 empty, 2 boolean. 10 warnings. Cleaning passed (120 rows, 21 model features); 3 duplicate rows removed. Leading quality warnings: income 41% missing; empty_column 100%; 3 duplicates (2.4%). |
+| messy synthetic CSV | `target` | `target` | binary | binary | yes (`leaky_copy`) | no | Types: 1 numeric, 1 categorical, 1 constant, 1 ID, 1 datetime, 1 text, 1 empty, 2 boolean. 10 warnings. Cleaning passed (120 rows, 21 model features); 3 duplicate rows removed. Leading quality warnings: empty_column 100% missing; income 41%; 3 duplicates (2.4%). |
 | format sample CSV | `target` | `target` | binary | binary | no | no | Types: 1 numeric, 1 categorical, 1 boolean. 3 warnings. Cleaning passed (48 rows, 5 model features); no quality warnings. |
 | format sample Excel | `target` | `target` | binary | binary | no | no | Types: 1 numeric, 1 categorical, 1 boolean. 3 warnings. Cleaning passed (48 rows, 5 model features); no quality warnings. |
 | format sample Parquet | `target` | `target` | binary | binary | no | no | Types: 1 numeric, 1 categorical, 1 boolean. 3 warnings. Cleaning passed (48 rows, 5 model features); no quality warnings. |
@@ -35,6 +36,19 @@ below summarizes column types by count to keep the notes readable.
 **Mismatches:** none. The two special cases are explicit: California housing
 was skipped because it is unavailable offline; the empty CSV's expected
 empty-input refusal is shown as a crash.
+
+## Manual bug regressions
+
+- A constant column named `target` remains the selected candidate, then raises
+  `Target 'target' has only one class; cannot train.` instead of falling back.
+- On Wine with the label renamed to `cultivar` and moved into the middle,
+  automatic detection selects `cultivar` with low confidence and requests
+  confirmation; `cultivar` is also ranked as an alternative when `proline` is
+  explicitly selected.
+- Float `0.0`/`1.0` classification labels display as `0`/`1`.
+- Outlier warnings are individual only above 5%; lower rates are summarized,
+  and warning ordering prioritizes leakage, high missingness, then duplicates.
+- Quality reports identify ID-like and free-text columns as information.
 
 The verifier generated reusable upload fixtures in `tests/data/`:
 `messy_synthetic.csv`, `empty.csv`, and `format_sample` files in CSV, Excel,
@@ -51,10 +65,10 @@ Command: `python -m pytest --cov=src.autopilot --cov-report=term-missing -q`
 | --- | ---: | ---: | ---: |
 | `src/autopilot/__init__.py` | 5 | 0 | 100% |
 | `src/autopilot/clean.py` | 109 | 5 | 95% |
-| `src/autopilot/inspect.py` | 403 | 45 | 89% |
-| `src/autopilot/quality.py` | 145 | 14 | 90% |
-| `src/autopilot/target.py` | 182 | 16 | 91% |
-| **Total** | **844** | **80** | **91%** |
+| `src/autopilot/inspect.py` | 413 | 41 | 90% |
+| `src/autopilot/quality.py` | 160 | 14 | 91% |
+| `src/autopilot/target.py` | 237 | 20 | 92% |
+| **Total** | **924** | **80** | **91%** |
 
 No AutoPilot function had zero executed statements. Some individual branches
 remain uncovered, including report text truncation and invalid-input handling
@@ -80,6 +94,6 @@ matches `HEAD` with no diff.
 
 ## Recommended follow-up
 
-No feature fixes are indicated by this run. Populate the local California
-housing cache if that dataset must be verified without network access; the
-empty-file refusal is expected and did not disrupt the other cases.
+The reported AutoPilot regressions are fixed and covered. Populate the local
+California housing cache if that dataset must be verified without network
+access; the empty-file refusal is expected and did not disrupt the other cases.

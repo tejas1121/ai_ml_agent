@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 
 TaskType = Literal["binary", "multiclass", "regression"]
+ConfidenceLevel = Literal["high", "medium", "low"]
 
 TARGET_HINTS = (
     "target", "label", "class", "y", "outcome", "result", "churn", "default",
@@ -41,6 +42,8 @@ class TargetResult:
     alternatives: list[TargetCandidate] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     missing_count: int = 0
+    confidence_level: ConfidenceLevel = "low"
+    needs_confirmation: bool = False
 
 
 @dataclass
@@ -50,6 +53,18 @@ class TaskTypeResult:
     task_type: TaskType
     reason: str
     warnings: list[str] = field(default_factory=list)
+
+
+def class_labels_as_strings(series: pd.Series) -> pd.Series:
+    """Render integer-valued numeric classes without a trailing decimal."""
+    if pd.api.types.is_bool_dtype(series.dtype):
+        return series.astype(str)
+    numeric = pd.to_numeric(series, errors="coerce")
+    if numeric.notna().all() and bool(
+        np.all(np.isclose(numeric.to_numpy(dtype=float), np.round(numeric)))
+    ):
+        return numeric.map(lambda value: str(int(value)))
+    return series.astype(str)
 
 
 def _snake(name: str) -> str:
@@ -90,8 +105,9 @@ def _candidate(
     name: str,
     position: int,
     n_columns: int,
+    series: pd.Series,
 ) -> TargetCandidate:
-    """Score one eligible column using name and position evidence."""
+    """Score one candidate using its name, values, and position."""
     hint, strength = _name_hint(name)
     reasons: list[str] = []
     score = 0.0
@@ -99,12 +115,48 @@ def _candidate(
         points = {"exact": 10.0, "token": 5.0, "partial": 3.0}[strength]
         score += points
         reasons.append(f"column name {strength}-matches target hint '{hint}'")
+    else:
+        likeness, likeness_reasons = _target_likeness(series)
+        score += likeness
+        reasons.extend(likeness_reasons)
+    if _is_id_like(name, series, hint is not None):
+        score -= 8.0
+        reasons.append("ID-like column penalty")
     if position == n_columns - 1:
         score += 2.0
         reasons.append("last-column bonus")
-    if not reasons:
-        reasons.append("no target-name hint or last-column signal")
     return TargetCandidate(name, score, tuple(reasons))
+
+
+def _target_likeness(series: pd.Series) -> tuple[float, list[str]]:
+    """Score classification-like columns above continuous, high-unique data."""
+    non_null = series.dropna()
+    if non_null.empty:
+        return -8.0, ["no non-missing values"]
+
+    n_unique = int(non_null.nunique())
+    unique_ratio = n_unique / len(non_null)
+    if pd.api.types.is_numeric_dtype(series.dtype):
+        numeric = pd.to_numeric(non_null, errors="coerce")
+        integer_like = numeric.notna().all() and bool(
+            np.all(np.isclose(numeric.to_numpy(dtype=float), np.round(numeric)))
+        )
+        if integer_like and n_unique <= 20:
+            return 8.0, ["low-cardinality integer target-like values"]
+        if unique_ratio > 0.5 or n_unique > MAX_CLASSES:
+            return -6.0, ["continuous or high-unique numeric penalty"]
+        return 2.0, ["low-cardinality numeric values"]
+
+    text = non_null.astype(str)
+    average_length = float(text.str.len().mean())
+    average_words = float(text.str.split().str.len().mean())
+    if average_length >= 25 and average_words >= 3:
+        return -8.0, ["free-text column penalty"]
+    if n_unique <= MAX_CLASSES and unique_ratio <= 0.5:
+        return 7.0, ["low-cardinality categorical target-like values"]
+    if unique_ratio >= 0.9:
+        return -6.0, ["high-unique categorical penalty"]
+    return 1.0, ["categorical values"]
 
 
 def detect_target(
@@ -115,10 +167,10 @@ def detect_target(
 ) -> TargetResult:
     """Choose a target column and explain the choice.
 
-    ID-like and constant columns are excluded from automatic selection. An
-    explicit ``user_target`` is validated and honored, with a warning if it
-    appears to be an identifier. This function never mutates ``df``; missing
-    target rows are counted and warned about for downstream cleaning.
+    ID-like columns are excluded from automatic selection. A hinted constant
+    column remains eligible so task validation can report the unusable target
+    instead of silently choosing a different column. An explicit ``user_target``
+    is validated and honored. This function never mutates ``df``.
 
     ``candidate_columns`` is an internal integration hook used by
     ``inspect_dataset`` to retain its existing exclusion of unusable columns.
@@ -162,33 +214,39 @@ def detect_target(
             alternatives=alternatives[:3],
             warnings=warnings,
             missing_count=missing_count,
+            confidence_level="high",
+            needs_confirmation=False,
         )
 
     allowed = set(candidate_columns) if candidate_columns is not None else set(df.columns)
     ranked: list[TargetCandidate] = []
+    selectable: list[TargetCandidate] = []
     ignored_ids: list[str] = []
     for position, column in enumerate(df.columns):
         name = str(column)
-        if column not in allowed:
+        has_hint = _name_hint(name)[0] is not None
+        if column not in allowed and not has_hint:
             continue
         series = df.iloc[:, position]
         non_null = series.dropna()
-        if non_null.empty or non_null.nunique() <= 1:
+        if (non_null.empty or non_null.nunique() <= 1) and not has_hint:
             continue
-        has_hint = _name_hint(name)[0] is not None
+        candidate = _candidate(name, position, len(df.columns), series)
+        ranked.append(candidate)
         if _is_id_like(name, series, has_hint):
             ignored_ids.append(name)
             continue
-        ranked.append(_candidate(name, position, len(df.columns)))
+        selectable.append(candidate)
 
-    if not ranked:
+    if not selectable:
         detail = f" ID-like columns were excluded: {ignored_ids}." if ignored_ids else ""
         raise ValueError(
             "No suitable target candidate was found; pass user_target explicitly."
             + detail
         )
     ranked.sort(key=lambda item: (item.score, positions[item.column]), reverse=True)
-    selected = ranked[0]
+    selectable.sort(key=lambda item: (item.score, positions[item.column]), reverse=True)
+    selected = selectable[0]
     chosen_series = df[selected.column]
     warnings = []
     if ignored_ids:
@@ -199,14 +257,34 @@ def detect_target(
             f"Target {selected.column!r} has {missing_count} missing value(s); "
             "they will be dropped before modelling."
         )
+    other_scores = [candidate.score for candidate in ranked if candidate != selected]
+    top_two_close = bool(
+        other_scores and selected.score - max(other_scores) <= 2.0
+    )
+    has_name_hint = _name_hint(selected.column)[0] is not None
+    needs_confirmation = not has_name_hint or top_two_close
+    if not has_name_hint:
+        confidence_level: ConfidenceLevel = "low"
+    elif needs_confirmation:
+        confidence_level = "medium"
+    elif _name_hint(selected.column)[1] == "exact":
+        confidence_level = "high"
+    else:
+        confidence_level = "medium"
     confidence = min(0.99, max(0.05, selected.score / 10.0))
+    if confidence_level == "low":
+        confidence = min(confidence, 0.5)
+    elif confidence_level == "medium":
+        confidence = min(confidence, 0.75)
     return TargetResult(
         target=selected.column,
         confidence=confidence,
         reason="; ".join(selected.reasons),
-        alternatives=ranked[1:4],
+        alternatives=[candidate for candidate in ranked if candidate != selected][:3],
         warnings=warnings,
         missing_count=missing_count,
+        confidence_level=confidence_level,
+        needs_confirmation=needs_confirmation,
     )
 
 
@@ -224,12 +302,10 @@ def _rank_alternatives(
             continue
         series = df.iloc[:, position]
         non_null = series.dropna()
-        if non_null.empty or non_null.nunique() <= 1:
-            continue
         has_hint = _name_hint(name)[0] is not None
-        if _is_id_like(name, series, has_hint):
+        if (non_null.empty or non_null.nunique() <= 1) and not has_hint:
             continue
-        ranked.append(_candidate(name, position, len(df.columns)))
+        ranked.append(_candidate(name, position, len(df.columns), series))
     ranked.sort(
         key=lambda item: (item.score, list(map(str, df.columns)).index(item.column)),
         reverse=True,
@@ -257,7 +333,9 @@ def detect_task_type(
         raise ValueError(f"Target {series.name!r} has no non-null values.")
     n_unique = int(non_null.nunique())
     if n_unique < 2:
-        raise ValueError(f"Target {series.name!r} has only one distinct value.")
+        raise ValueError(
+            f"Target {series.name!r} has only one class; cannot train."
+        )
 
     allowed_tasks = {"binary", "multiclass", "regression"}
     if user_task is not None and user_task not in allowed_tasks:

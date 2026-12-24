@@ -75,7 +75,9 @@ print(task.task_type, task.reason)
 
 `detect_target` validates an explicit `user_target` when supplied, reports
 alternative columns and reasons, and warns about missing values or ID-like
-selections. `detect_task_type` accepts `user_task="binary"`,
+selections. Guessed targets also report a `confidence_level` (`high`,
+`medium`, or `low`) and `needs_confirmation`; review candidates when
+confirmation is requested. `detect_task_type` accepts `user_task="binary"`,
 `"multiclass"`, or `"regression"` to override inference. The integrated
 `inspect_dataset` workflow uses these same detectors, and `prepare_xy` drops
 rows with missing target values. Its `DatasetReport.quality_report` includes
