@@ -16,10 +16,18 @@ import re
 import warnings
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable
 
 import numpy as np
 import pandas as pd
+from src.autopilot.target import (
+    ID_NAME,
+    detect_target,
+    detect_task_type,
+)
+
+if TYPE_CHECKING:
+    from src.autopilot.quality import QualityReport
 
 # --------------------------------------------------------------------------
 # Tunable thresholds (kept together so they are easy to explain and change)
@@ -39,17 +47,10 @@ HIGH_CARDINALITY = 20         # categorical levels above this use target encodin
 ID_UNIQUE_MIN = 0.95          # unique ratio above which a short string column is an ID
 TEXT_MIN_CHARS = 25           # average length for a column to count as free text
 TEXT_MIN_WORDS = 3.0
-MAX_CLASSES = 100             # more classes than this is not treated as classification
 LEAK_SCORE = 0.99             # single-column predictiveness above this is suspicious
 RARE_CLASS_ROWS = 5           # classes with fewer rows cannot be stratified in 5-fold CV
 LEAK_SAMPLE_ROWS = 50_000
 
-TARGET_HINTS = (
-    "target", "label", "class", "y", "outcome", "result", "churn", "default",
-    "survived", "fraud", "is_fraud", "diagnosis", "price", "salary", "sales",
-    "response", "status", "category", "output",
-)
-ID_NAME = re.compile(r"(?:^|_)(id|uuid|guid|index|idx|serial|key|row|rowid|record)(?:$|_)")
 CURRENCY = re.compile(r"[\s,$€£₹¥]")
 DATE_LIKE = re.compile(r"\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|\d{1,2}:\d{2}|[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{2,4}")
 
@@ -85,6 +86,7 @@ class DatasetReport:
     warnings: list[str]
     task_reason: str = ""
     target_reason: str = ""
+    quality_report: QualityReport | None = None
 
     # convenient views -------------------------------------------------
     def features(self, kind: str | None = None) -> list[str]:
@@ -146,6 +148,8 @@ class DatasetReport:
         if self.warnings:
             lines += ["", "WARNINGS", "-" * 60]
             lines += [f"! {w}" for w in self.warnings]
+        if self.quality_report is not None:
+            lines += ["", self.quality_report.to_text()]
         return "\n".join(lines)
 
 
@@ -347,47 +351,13 @@ def infer_column(series: pd.Series) -> ColumnInfo:
 # --------------------------------------------------------------------------
 def suggest_target(df: pd.DataFrame, infos: dict[str, ColumnInfo]) -> tuple[str, str]:
     usable = [c for c in df.columns if infos[c].kind in {"numeric", "boolean", "categorical"}]
-    by_snake = {_snake(c): c for c in usable}
-    for hint in TARGET_HINTS:
-        if hint in by_snake:
-            return by_snake[hint], f"column name matches '{hint}'"
-    for c in usable:
-        tokens = _snake(c).split("_")
-        for hint in TARGET_HINTS:
-            if hint in tokens and len(hint) > 1:
-                return c, f"column name contains '{hint}'"
-    last = df.columns[-1]
-    if last in usable:
-        return last, "last column (no name hint found; pass target= to choose)"
-    if usable:
-        return usable[-1], "last usable column (no name hint found; pass target= to choose)"
-    raise ValueError("No column could serve as a target; pass target= explicitly.")
+    result = detect_target(df, candidate_columns=usable)
+    return result.target, result.reason
 
 
 def detect_task(y: pd.Series, info: ColumnInfo) -> tuple[str, str]:
-    non_null = y.dropna()
-    k = int(non_null.nunique())
-    if k < 2:
-        raise ValueError(f"Target {y.name!r} has fewer than two distinct values.")
-    if info.kind == "boolean" or k == 2:
-        return "binary", "two distinct target values"
-    if info.kind == "numeric":
-        vals = parse_numeric(non_null)
-        integer_like = bool(np.all(np.isclose(vals, np.round(vals))))
-        if not integer_like:
-            return "regression", "target has non-integer numeric values"
-        if k > 20:
-            return "regression", f"integer target with {k} distinct values"
-        return "multiclass", (
-            f"integer target with only {k} distinct values; pass task='regression' "
-            "if these are quantities rather than categories"
-        )
-    if k > MAX_CLASSES:
-        raise ValueError(
-            f"Target {y.name!r} has {k} categories; more than {MAX_CLASSES} is not "
-            "supported for classification."
-        )
-    return "multiclass", f"{k} target categories"
+    result = detect_task_type(y, column_kind=info.kind)
+    return result.task_type, result.reason
 
 
 def target_as_model_input(y: pd.Series, info: ColumnInfo, task: str) -> pd.Series:
@@ -491,23 +461,27 @@ def inspect_dataset(
     infos = {c: infer_column(df[c]) for c in df.columns}
     warn: list[str] = []
 
-    if target is None:
-        target, target_reason = suggest_target(df, infos)
+    candidate_columns = [
+        c for c in df.columns if infos[c].kind in {"numeric", "boolean", "categorical"}
+    ]
+    target_result = detect_target(
+        df,
+        user_target=target,
+        candidate_columns=candidate_columns if target is None else None,
+    )
+    target = target_result.target
+    target_reason = target_result.reason
+    warn.extend(target_result.warnings)
+    if target_result.reason != "chosen by user":
         warn.append(f"Target was guessed as {target!r} ({target_reason}). Pass target= to override.")
-    else:
-        if target not in df.columns:
-            raise KeyError(f"Target column {target!r} not found. Columns: {list(df.columns)}")
-        target_reason = "chosen by user"
     tinfo = infos[target]
     if tinfo.kind in {"empty", "constant"}:
         raise ValueError(f"Target {target!r} is {tinfo.kind}; it cannot be predicted.")
 
-    if task is None:
-        task, task_reason = detect_task(df[target], tinfo)
-    else:
-        if task not in {"binary", "multiclass", "regression"}:
-            raise ValueError("task must be 'binary', 'multiclass' or 'regression'")
-        task_reason = "chosen by user"
+    task_result = detect_task_type(df[target], user_task=task, column_kind=tinfo.kind)
+    task = task_result.task_type
+    task_reason = task_result.reason
+    warn.extend(task_result.warnings)
 
     y = target_as_model_input(df[target], tinfo, task)
     if task == "regression" and y.notna().mean() < 0.9:
@@ -607,10 +581,14 @@ def inspect_dataset(
     if n_eff < 100:
         warn.append(f"Only about {n_eff} usable rows; results will be noisy.")
 
+    from src.autopilot.quality import build_quality_report
+
+    quality_report = build_quality_report(df, target, task)
     return DatasetReport(
         n_rows=int(len(df)), n_cols=int(df.shape[1]), target=target, task=task,
         columns=list(infos.values()), target_summary=target_summary,
         duplicate_rows=duplicate_rows, conflicting_duplicates=conflicting,
         missing_target_rows=missing_target, warnings=warn,
         task_reason=task_reason, target_reason=target_reason,
+        quality_report=quality_report,
     )

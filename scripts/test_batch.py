@@ -31,6 +31,18 @@ class BatchPathTests(unittest.TestCase):
         self.assertEqual(traces, mock_root / "traces")
         self.assertEqual(database, mock_root / "memory.db")
 
+    def test_live_defaults_are_isolated_under_results_demo(self) -> None:
+        results, traces, database = run_batch._resolve_batch_paths(
+            False,
+            None,
+            None,
+            None,
+        )
+        demo_root = (PROJECT_ROOT / "results" / "demo").resolve()
+        self.assertEqual(results, demo_root / "agent_results.csv")
+        self.assertEqual(traces, demo_root / "traces")
+        self.assertEqual(database, demo_root / "memory.db")
+
     def test_mock_refuses_real_paths_and_other_output_directories(self) -> None:
         real_paths = (
             ("results/agent_results.csv", None, None),

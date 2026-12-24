@@ -120,6 +120,16 @@ def main() -> int:
         default=None,
         help="CSV result path, relative to the project root unless absolute.",
     )
+    parser.add_argument(
+        "--trace-dir",
+        default=None,
+        help="Trace output directory (defaults to results/demo/traces for live runs).",
+    )
+    parser.add_argument(
+        "--allow-overwrite",
+        action="store_true",
+        help="Allow replacing an existing frozen result or trace.",
+    )
     args = parser.parse_args()
 
     if not re.fullmatch(r"[A-Za-z0-9._-]+", args.dataset):
@@ -130,7 +140,7 @@ def main() -> int:
         requested_results_file = (
             "results/mock/agent_results.csv"
             if args.mock_llm
-            else "results/agent_results.csv"
+            else "results/demo/agent_results.csv"
         )
     results_path = _resolve_results_path(requested_results_file)
     default_live_results = (PROJECT_ROOT / "results" / "agent_results.csv").resolve()
@@ -170,8 +180,14 @@ def main() -> int:
             mode=mode,
             method=args.method,
             memory_db=_resolve_results_path(args.memory_db),
+            trace_dir=(
+                _resolve_results_path(args.trace_dir)
+                if args.trace_dir
+                else None
+            ),
+            allow_overwrite=args.allow_overwrite,
         )
-    except RuntimeError as error:
+    except (FileExistsError, RuntimeError) as error:
         print(f"Agent run failed: {error}", file=sys.stderr)
         return 1
     finally:

@@ -78,13 +78,13 @@ def _resolve_batch_paths(
     result_value = results_file or (
         mock_root / "agent_results.csv"
         if mock_llm
-        else "results/agent_results.csv"
+        else "results/demo/agent_results.csv"
     )
     traces_value = traces_dir or (
-        mock_root / "traces" if mock_llm else "results/traces"
+        mock_root / "traces" if mock_llm else "results/demo/traces"
     )
     database_value = memory_db or (
-        mock_root / "memory.db" if mock_llm else "data/memory.db"
+        mock_root / "memory.db" if mock_llm else "results/demo/memory.db"
     )
     results_path = _project_path(result_value).resolve()
     trace_path = _project_path(traces_value).resolve()
@@ -236,6 +236,7 @@ def _run_method(
     trace_dir: Path,
     memory_db: Path,
     mock_llm: bool,
+    allow_overwrite: bool,
 ) -> dict[str, Any]:
     temporary_directory: tempfile.TemporaryDirectory[str] | None = None
     client: LLMClient | None = None
@@ -270,6 +271,7 @@ def _run_method(
                 method=method,
                 memory_db=memory_db,
                 trace_dir=trace_dir,
+                allow_overwrite=allow_overwrite,
             )
     finally:
         if temporary_directory is not None:
@@ -286,6 +288,7 @@ def _run_phase(
     mock_llm: bool,
     allow_partial: bool,
     limit: int | None,
+    allow_overwrite: bool,
     counts: dict[str, int],
 ) -> None:
     if phase == "build":
@@ -342,6 +345,7 @@ def _run_phase(
                     trace_dir,
                     memory_db,
                     mock_llm,
+                    allow_overwrite,
                 )
             except Exception as error:
                 _append_batch_error(dataset, method, seed, error, mock_llm)
@@ -379,6 +383,11 @@ def main() -> int:
     parser.add_argument("--allow-partial", action="store_true")
     parser.add_argument("--traces-dir")
     parser.add_argument("--memory-db")
+    parser.add_argument(
+        "--allow-overwrite",
+        action="store_true",
+        help="Allow replacing an existing frozen result or trace.",
+    )
     args = parser.parse_args()
     if args.limit is not None and args.limit < 0:
         parser.error("--limit must be non-negative.")
@@ -429,6 +438,7 @@ def main() -> int:
                 args.mock_llm,
                 args.allow_partial,
                 args.limit,
+                args.allow_overwrite,
                 counts,
             )
     except MemoryPoolError as error:

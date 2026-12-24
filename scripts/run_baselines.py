@@ -22,6 +22,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src.baselines import run_autogluon, run_xgboost_default
 from src.data import load_dataset
+from src.output_safety import guard_output_path
 from src.tracking import log_run
 
 RESULT_COLUMNS = (
@@ -160,6 +161,15 @@ def main() -> None:
         action="store_true",
         help="Run the first two datasets, seed 0, and a 60-second AutoGluon limit.",
     )
+    parser.add_argument(
+        "--results-file",
+        help="CSV output path, relative to the project root unless absolute.",
+    )
+    parser.add_argument(
+        "--allow-overwrite",
+        action="store_true",
+        help="Allow replacing an existing frozen result or trace.",
+    )
     arguments = parser.parse_args()
     config = _load_config()
     datasets = config["datasets"][:2] if arguments.quick else config["datasets"]
@@ -169,9 +179,22 @@ def main() -> None:
         if arguments.quick
         else config["time_limits"]["autogluon"]
     )
-    csv_path = PROJECT_ROOT / config["paths"]["results"]
-    if arguments.quick:
-        csv_path = csv_path.with_name("baselines_quick.csv")
+    if arguments.results_file:
+        csv_path = Path(arguments.results_file)
+        if not csv_path.is_absolute():
+            csv_path = PROJECT_ROOT / csv_path
+    elif arguments.quick:
+        csv_path = PROJECT_ROOT / "results" / "demo" / "baselines_quick.csv"
+    else:
+        csv_path = PROJECT_ROOT / "results" / "demo" / "baselines.csv"
+    try:
+        guard_output_path(
+            csv_path,
+            project_root=PROJECT_ROOT,
+            allow_overwrite=arguments.allow_overwrite,
+        )
+    except FileExistsError as error:
+        parser.error(str(error))
     finished = _read_finished_rows(csv_path)
     runs = [
         (dataset, method, seed)

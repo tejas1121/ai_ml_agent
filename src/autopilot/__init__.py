@@ -20,11 +20,28 @@ from src.autopilot.inspect import (
     load_table,
 )
 from src.autopilot.clean import build_preprocessor, prepare_xy
+from src.autopilot.quality import QualityReport, build_quality_report
+from src.autopilot.target import (
+    TargetCandidate,
+    TargetResult,
+    TaskType,
+    TaskTypeResult,
+    detect_target,
+    detect_task_type,
+)
 
 __all__ = [
     "ColumnInfo",
     "DatasetReport",
+    "QualityReport",
+    "TargetCandidate",
+    "TargetResult",
+    "TaskType",
+    "TaskTypeResult",
     "build_preprocessor",
+    "build_quality_report",
+    "detect_target",
+    "detect_task_type",
     "inspect_dataset",
     "load_table",
     "prepare_xy",

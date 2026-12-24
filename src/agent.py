@@ -18,6 +18,7 @@ from src.evaluate_final import final_test_auc
 from src.infra import is_infrastructure_error
 from src.llm import LLMClient, LLMResult
 from src.memory import format_memory_context, retrieve
+from src.output_safety import guard_output_path
 from src.profiler import meta_features, profile_dataset, profile_to_text
 from src.sandbox import SandboxResult, run_candidate
 from src.train_only import load_train_only
@@ -478,6 +479,7 @@ def run_agent(
     method: str = "plain",
     memory_db: Path | None = None,
     trace_dir: Path | None = None,
+    allow_overwrite: bool = False,
 ) -> dict[str, Any]:
     config = _load_config()
     agent_config = config["agent"]
@@ -494,9 +496,24 @@ def run_agent(
     trace_root = trace_dir or (
         PROJECT_ROOT / "results" / "mock" / "traces"
         if mode == "mock"
-        else PROJECT_ROOT / "results" / "traces"
+        else PROJECT_ROOT / "results" / "demo" / "traces"
     )
     trace_path = trace_root / f"{dataset}_{method}_{seed}.jsonl"
+    result_path = results_file or PROJECT_ROOT / "results" / (
+        Path("mock") / "agent_results.csv"
+        if mode == "mock"
+        else Path("demo") / "agent_results.csv"
+    )
+    guard_output_path(
+        trace_path,
+        project_root=PROJECT_ROOT,
+        allow_overwrite=allow_overwrite,
+    )
+    guard_output_path(
+        result_path,
+        project_root=PROJECT_ROOT,
+        allow_overwrite=allow_overwrite,
+    )
     trace_path.parent.mkdir(parents=True, exist_ok=True)
     trace_header = {
         "type": "header",
@@ -507,9 +524,6 @@ def run_agent(
     trace_path.write_text(
         json.dumps(trace_header, ensure_ascii=False) + "\n",
         encoding="utf-8",
-    )
-    result_path = results_file or PROJECT_ROOT / "results" / (
-        Path("mock") / "agent_results.csv" if mode == "mock" else Path("agent_results.csv")
     )
     state = AgentState(dataset=dataset, seed=seed, method=method)
     test_auc: float | None = None

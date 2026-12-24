@@ -35,8 +35,12 @@ tabagent/catboost_info/
 
 results/mock/
 data/
+!tests/data/
+!tests/data/**
 
 backup_plain/
 backup_before_rerun/llm_cache/
 
 .venv-dash/
+results/demo/
+demo/

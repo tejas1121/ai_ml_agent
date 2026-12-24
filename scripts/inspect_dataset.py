@@ -20,6 +20,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.autopilot import build_preprocessor, inspect_dataset, load_table, prepare_xy  # noqa: E402
+from src.output_safety import guard_output_path  # noqa: E402
 
 
 def quick_check(df, report) -> str:
@@ -66,6 +67,11 @@ def main() -> int:
     parser.add_argument("--drop", nargs="*", default=[], help="columns to exclude")
     parser.add_argument("--keep", nargs="*", default=[], help="columns to keep even if flagged")
     parser.add_argument("--json-out", help="write the report as JSON to this path")
+    parser.add_argument(
+        "--allow-overwrite",
+        action="store_true",
+        help="Allow replacing an existing frozen result or trace.",
+    )
     parser.add_argument("--check", action="store_true", help="run a quick 5-fold CV sanity check")
     args = parser.parse_args()
 
@@ -75,7 +81,13 @@ def main() -> int:
                              drop_columns=args.drop, keep_columns=args.keep)
     print(report.to_text())
     if args.json_out:
-        Path(args.json_out).write_text(json.dumps(report.to_dict(), indent=2, default=str), encoding="utf-8")
+        output_path = Path(args.json_out).resolve()
+        guard_output_path(
+            output_path,
+            project_root=PROJECT_ROOT,
+            allow_overwrite=args.allow_overwrite,
+        )
+        output_path.write_text(json.dumps(report.to_dict(), indent=2, default=str), encoding="utf-8")
         print(f"\nReport written to {args.json_out}")
     if args.check:
         print(quick_check(df, report))

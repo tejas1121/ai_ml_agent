@@ -58,6 +58,43 @@ target as `0`/`1`, keeps categorical features as categories/objects, and makes
 a stratified 80/20 split. The test split is only passed to the final test-score
 calculation; cross-validation uses the training split only.
 
+## AutoPilot target and task detection
+
+The AutoPilot tabular-file workflow is separate from the frozen binary OpenML
+experiment pipeline. Target selection and task inference are available as:
+
+```python
+from src.autopilot import detect_target, detect_task_type, load_table
+
+df = load_table("my_data.csv")
+target = detect_target(df)
+task = detect_task_type(df[target.target], user_task=None)
+print(target.target, target.confidence, target.alternatives)
+print(task.task_type, task.reason)
+```
+
+`detect_target` validates an explicit `user_target` when supplied, reports
+alternative columns and reasons, and warns about missing values or ID-like
+selections. `detect_task_type` accepts `user_task="binary"`,
+`"multiclass"`, or `"regression"` to override inference. The integrated
+`inspect_dataset` workflow uses these same detectors, and `prepare_xy` drops
+rows with missing target values. Its `DatasetReport.quality_report` includes
+missingness, duplicates, feature outliers and cardinality, and target balance
+or skewness. You can also build a standalone report:
+
+```python
+from src.autopilot import build_quality_report, inspect_dataset
+
+report = inspect_dataset(df, target="churn")
+print(report.quality_report.to_text())
+print(report.to_dict()["quality_report"])
+
+quality = build_quality_report(df, target_col="churn", task_type="binary")
+```
+
+For inputs above 200,000 rows, outlier statistics use a fixed-seed 200,000-row
+sample; the quality report marks that sampling was used.
+
 ## Baselines
 
 Smoke test (first two configured datasets, seed 0, AutoGluon limit 60 seconds):
@@ -176,6 +213,12 @@ separate outputs and the checked-in offline fixture traces:
   --memory-db results/mock/batch_memory.db
 ```
 
+Single-agent, batch, baseline, and zoo runs default their generated outputs to
+`results/demo/` so they do not alter the frozen experiment record. AutoPilot
+JSON reports can also be saved there with `--json-out`. Existing files in the
+frozen trace directories and frozen result files are protected; an intentional
+replacement requires `--allow-overwrite`.
+
 Generate the detailed report, tables and standard analysis figures under
 `results/analysis/` with:
 
@@ -213,7 +256,7 @@ frozen and can be regenerated with `scripts\summarize.py`.
 | `results/zoo_results.csv` | `2CF0CA3C88EBBE75C6B76DFF6192482224FA0C5E5AC9685B27678CCD92C0043F` |
 | `results/baselines.csv` | `284C5C411C0D1804D92918FA81E52C46BA01BBFCF2B2ADE12C99AD83FE625F0E` |
 | `data/memory.db` | `60E697B6881C66AC2CA8C1B044D591B148ABB495E4B67844BA5BC378F430EFCE` |
-| `src/agent.py` | `54D7F4C930B87F53572570FA6A7B797CE80D2FD6A516463DC34015EA7D702ABC` |
+| `src/agent.py` | `880D8E6F59958F96839BD5B629D95D2C9DD676155087434A3887A4AC75725E25` |
 | `src/code_template.py` | `9EF6D132BB23156DE116EE34D6EEC2D85444978C9A218CF8D9907139E83C2C3B` |
 | `src/sandbox.py` | `36C0B68FFD94188E0F92CB0FADC68DB392AE46833316FD0FDB005C1397E100BB` |
 | `src/memory.py` | `0F81ACF6B267DE90FB8F7C668E5EDBDB1C0AD2CBF487ECDCAD14BF252FE60863` |

@@ -17,6 +17,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.zoo import CandidateResult, run_zoo_dataset
+from src.output_safety import guard_output_path
 
 RESULT_COLUMNS = (
     "dataset",
@@ -44,27 +45,28 @@ def _within(path: Path, directory: Path) -> bool:
         return False
 
 
-def _validate_paths(results_file: Path, traces_dir: Path) -> None:
-    protected_files = (
-        PROJECT_ROOT / "results" / "agent_results.csv",
-        PROJECT_ROOT / "results" / "baselines.csv",
-        PROJECT_ROOT / "data" / "memory.db",
+def _validate_paths(
+    results_file: Path,
+    trace_paths: list[Path],
+    allow_overwrite: bool,
+) -> None:
+    protected_database = (PROJECT_ROOT / "data" / "memory.db").resolve()
+    if results_file == protected_database or _within(results_file, protected_database):
+        raise ValueError(f"Zoo results cannot use the memory database path: {results_file}")
+    for trace_path in trace_paths:
+        if trace_path == protected_database or _within(trace_path, protected_database):
+            raise ValueError(f"Zoo traces cannot use the memory database path: {trace_path}")
+    guard_output_path(
+        results_file,
+        project_root=PROJECT_ROOT,
+        allow_overwrite=allow_overwrite,
     )
-    protected_trace_dir = PROJECT_ROOT / "results" / "traces"
-    if any(
-        results_file == path.resolve() or _within(results_file, path)
-        for path in protected_files
-    ):
-        raise ValueError(f"Refusing to overwrite protected result path: {results_file}")
-    if _within(results_file, protected_trace_dir):
-        raise ValueError(f"Zoo results cannot be written under {protected_trace_dir}.")
-    if _within(traces_dir, protected_trace_dir):
-        raise ValueError(f"Zoo traces cannot be written under {protected_trace_dir}.")
-    if any(
-        traces_dir == path.resolve() or _within(traces_dir, path)
-        for path in protected_files
-    ):
-        raise ValueError(f"Refusing to use protected output path: {traces_dir}")
+    for trace_path in trace_paths:
+        guard_output_path(
+            trace_path,
+            project_root=PROJECT_ROOT,
+            allow_overwrite=allow_overwrite,
+        )
 
 
 def _completed_runs(results_file: Path) -> set[tuple[str, int]]:
@@ -88,7 +90,18 @@ def _append_result(results_file: Path, result: dict[str, Any]) -> None:
         writer.writerow({column: result[column] for column in RESULT_COLUMNS})
 
 
-def _write_trace_header(path: Path, dataset: str, seed: int) -> None:
+def _write_trace_header(
+    path: Path,
+    dataset: str,
+    seed: int,
+    *,
+    allow_overwrite: bool = False,
+) -> None:
+    guard_output_path(
+        path,
+        project_root=PROJECT_ROOT,
+        allow_overwrite=allow_overwrite,
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
     header = {
         "type": "header",
@@ -136,21 +149,31 @@ def main() -> int:
     )
     parser.add_argument(
         "--results-file",
-        default="results/zoo_results.csv",
-        help="CSV output path (defaults to results/zoo_results.csv).",
+        default="results/demo/zoo_results.csv",
+        help="CSV output path (defaults to results/demo/zoo_results.csv).",
     )
     parser.add_argument(
         "--traces-dir",
-        default="results/zoo_traces",
-        help="Per-candidate trace directory (never results/traces).",
+        default="results/demo/zoo_traces",
+        help="Per-candidate trace directory (defaults under results/demo).",
+    )
+    parser.add_argument(
+        "--allow-overwrite",
+        action="store_true",
+        help="Allow replacing an existing frozen result or trace.",
     )
     args = parser.parse_args()
 
     results_file = _project_path(args.results_file)
     traces_dir = _project_path(args.traces_dir)
+    trace_paths = [
+        traces_dir / f"{dataset}_zoo_{seed}.jsonl"
+        for seed in args.seeds
+        for dataset in args.datasets
+    ]
     try:
-        _validate_paths(results_file, traces_dir)
-    except ValueError as error:
+        _validate_paths(results_file, trace_paths, args.allow_overwrite)
+    except (FileExistsError, ValueError) as error:
         parser.error(str(error))
 
     completed = _completed_runs(results_file)
@@ -164,7 +187,12 @@ def main() -> int:
                 continue
 
             trace_path = traces_dir / f"{dataset}_zoo_{seed}.jsonl"
-            _write_trace_header(trace_path, dataset, seed)
+            _write_trace_header(
+                trace_path,
+                dataset,
+                seed,
+                allow_overwrite=args.allow_overwrite,
+            )
             try:
                 result = run_zoo_dataset(
                     dataset,
