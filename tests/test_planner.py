@@ -11,7 +11,7 @@ import pytest
 from sklearn.linear_model import LogisticRegression
 
 from src.autopilot import automl, planner
-from src.autopilot.models import CVResult, ZooModel
+from src.autopilot.models import CVResult, ZooModel, model_zoo
 from src.llm import LLMClient, LLMResult, OllamaProvider, ProviderResponse
 from tests.test_models import fold_data, small_zoo, table
 
@@ -126,17 +126,36 @@ def _extra_trees_parameters(**overrides):
     }
 
 
+def _ensemble_candidate(results, member_names):
+    models = [results[name].model for name in member_names]
+    ensemble_model = ZooModel(
+        f"ensemble({' + '.join(member_names)})", "ensemble", None
+    )
+    ensemble_cv = CVResult(
+        ensemble_model,
+        [0.6] * 3,
+        [0.6] * 3,
+        [np.zeros((2, 2))] * 3,
+        0.02,
+    )
+    return planner.PlannerCandidate(
+        models,
+        ensemble_cv,
+        planner._candidate_signature(models),
+        [results[name] for name in member_names],
+    )
+
+
 def test_numeric_string_parameters_are_coerced(monkeypatch):
     data, selected, initial, results = candidates()
+    base_parameters = results["extra_trees"].model.estimator.get_params()
     client = MockLLM(
         [
             proposal(
                 {
                     "type": "change_model",
                     "family": "extra_trees",
-                    "parameters": _extra_trees_parameters(
-                        n_estimators="400", min_samples_leaf="4"
-                    ),
+                    "parameters": {"n_estimators": "400"},
                 }
             )
         ]
@@ -165,7 +184,16 @@ def test_numeric_string_parameters_are_coerced(monkeypatch):
 
     assert outcome.details["improved"]
     assert outcome.models[0].estimator.n_estimators == 400
-    assert outcome.models[0].estimator.min_samples_leaf == 4
+    assert outcome.models[0].estimator.min_samples_leaf == base_parameters["min_samples_leaf"]
+    assert outcome.models[0].estimator.max_features == base_parameters["max_features"]
+    assert outcome.details["attempts"][0]["evaluated_parameters"] == {
+        "extra_trees": {
+            "n_estimators": 400,
+            "min_samples_leaf": base_parameters["min_samples_leaf"],
+            "max_features": base_parameters["max_features"],
+            "class_weight": base_parameters["class_weight"],
+        }
+    }
 
 
 def test_range_value_has_field_error_and_is_sent_in_repair_prompt():
@@ -335,7 +363,7 @@ def test_modify_member_re_evaluates_the_complete_ensemble(monkeypatch):
                 {
                     "type": "modify_member",
                     "member": "extra_trees",
-                    "parameters": _extra_trees_parameters(n_estimators=200),
+                    "parameters": {"n_estimators": 200},
                 }
             )
         ]
@@ -378,8 +406,166 @@ def test_modify_member_re_evaluates_the_complete_ensemble(monkeypatch):
         "extra_trees",
     ]
     assert outcome.models[1].estimator.n_estimators == 200
+    assert outcome.models[1].estimator.max_features == members[1].estimator.max_features
+    assert outcome.models[1].estimator.min_samples_leaf == members[1].estimator.min_samples_leaf
     assert outcome.details["attempts"][0]["cv_score"] == pytest.approx(0.8)
+    assert outcome.details["attempts"][0]["evaluated_parameters"]["extra_trees"] == {
+        "n_estimators": 200,
+        "min_samples_leaf": members[1].estimator.min_samples_leaf,
+        "max_features": members[1].estimator.max_features,
+        "class_weight": members[1].estimator.class_weight,
+    }
     assert "current_ensemble_members" in client.calls[0][0][1]["content"]
+
+
+def test_partial_member_update_merges_onto_untuned_zoo_defaults():
+    _, _, _, results = candidates()
+    gradient = next(
+        model for model in model_zoo("binary")
+        if model.name == "gradient_boosting"
+    )
+    gradient_cv = CVResult(
+        gradient,
+        [0.7] * 3,
+        [0.7] * 3,
+        [np.zeros((2, 2))] * 3,
+        0.02,
+    )
+    results = {
+        "logistic_regression": results["logistic_regression"],
+        "gradient_boosting": gradient_cv,
+    }
+    current = _ensemble_candidate(results, ["logistic_regression", "gradient_boosting"])
+
+    models, _, _, _, evaluated_parameters = planner._candidate_from_action(
+        {
+            "type": "modify_member",
+            "member": "gradient_boosting",
+            "parameters": {"n_estimators": 200},
+        },
+        results,
+        True,
+        current,
+    )
+
+    updated = models[1].estimator
+    assert updated.n_estimators == 200
+    assert updated.learning_rate == 0.1
+    assert updated.max_depth == 3
+    assert updated.min_samples_leaf == 1
+    assert updated.subsample == 1.0
+    assert evaluated_parameters == {
+        "gradient_boosting": {
+            "learning_rate": 0.1,
+            "n_estimators": 200,
+            "max_depth": 3,
+            "min_samples_leaf": 1,
+            "subsample": 1.0,
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("parameters", "message_parts"),
+    [
+        (
+            {"not_a_parameter": 200},
+            ("Unknown parameter", "allowed parameter names", "n_estimators"),
+        ),
+        (
+            {"n_estimators": 50},
+            ("n_estimators must be an integer between 100 and 500",),
+        ),
+    ],
+)
+def test_partial_member_update_rejects_unknown_or_out_of_range_values(
+    parameters, message_parts
+):
+    _, _, _, results = candidates()
+    current = _ensemble_candidate(results, ["logistic_regression", "extra_trees"])
+
+    with pytest.raises(planner.PlannerActionError) as error:
+        planner._candidate_from_action(
+            {
+                "type": "modify_member",
+                "member": "extra_trees",
+                "parameters": parameters,
+            },
+            results,
+            True,
+            current,
+        )
+
+    for part in message_parts:
+        assert part in str(error.value)
+
+
+def test_identical_partial_member_update_is_noop_without_cv(monkeypatch):
+    data, _, _, results = candidates()
+    current = _ensemble_candidate(results, ["logistic_regression", "extra_trees"])
+    current.models[1].estimator.set_params(n_estimators=100)
+    current = planner.PlannerCandidate(
+        current.models,
+        current.cv,
+        planner._candidate_signature(current.models),
+        current.member_results,
+    )
+    client = MockLLM(
+        [
+            proposal(
+                {
+                    "type": "modify_member",
+                    "member": "extra_trees",
+                    "parameters": {"n_estimators": 100},
+                }
+            )
+        ]
+    )
+
+    def unexpected_cv(*args, **kwargs):
+        raise AssertionError("an unchanged partial update must not run CV")
+
+    monkeypatch.setattr(planner, "cross_validate_model", unexpected_cv)
+    outcome = planner.run_planner(
+        data,
+        current.models,
+        current.cv,
+        results,
+        "",
+        [],
+        warm_start_enabled=False,
+        iterations=1,
+        time_budget=None,
+        allow_ensemble=True,
+        client=client,
+    )
+
+    attempt = outcome.details["attempts"][0]
+    assert attempt["status"] == "no_op"
+    assert attempt["cv_score"] == current.cv.mean
+    assert attempt["evaluated_parameters"]["extra_trees"]["n_estimators"] == 100
+
+
+def test_structured_schema_allows_nonempty_partial_parameter_objects():
+    _, _, _, results = candidates()
+    current = _ensemble_candidate(results, ["logistic_regression", "extra_trees"])
+    schema = planner._proposal_schema(results, current, allow_ensemble=True)
+    actions = schema["properties"]["action"]["oneOf"]
+    parameter_schemas = [
+        action["properties"]["parameters"]
+        for action in actions
+        if action["properties"]["type"].get("const") in {
+            "change_model",
+            "modify_member",
+        }
+        and "parameters" in action["properties"]
+    ]
+
+    assert parameter_schemas
+    for parameter_schema in parameter_schemas:
+        assert parameter_schema["required"] == []
+        assert parameter_schema["minProperties"] == 1
+        assert parameter_schema["additionalProperties"] is False
 
 
 class CountingProvider:
@@ -520,16 +706,16 @@ def test_planner_off_preserves_results(isolated_memory):
 
 
 def test_planner_uses_training_folds_and_scores_test_once_at_the_end(
-    isolated_memory, monkeypatch
+    isolated_memory, monkeypatch, tmp_path
 ):
     events = []
     client = MockLLM(
         [
             proposal(
                 {
-                    "type": "change_features",
+                    "type": "change_model",
                     "family": "extra_trees",
-                    "changes": {"interactions": False},
+                    "parameters": {"n_estimators": 100},
                 }
             )
         ]
@@ -569,3 +755,11 @@ def test_planner_uses_training_folds_and_scores_test_once_at_the_end(
     assert events[0][1] + events[-1][1] == len(table("binary"))
     assert result.details["planner"]["attempts"]
     assert "Planner status:" in result.leaderboard.to_text()
+    result.save(tmp_path)
+    run_json = json.loads((tmp_path / "run.json").read_text(encoding="utf-8"))
+    assert (
+        run_json["planner"]["attempts"][0]["evaluated_parameters"]["extra_trees"][
+            "n_estimators"
+        ]
+        == 100
+    )

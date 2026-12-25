@@ -23,8 +23,7 @@ from src.autopilot.models import (
 )
 from src.autopilot.tuning import (
     describe_parameter_space,
-    validate_search_parameters,
-    validate_warm_start_parameters,
+    merge_search_parameters,
 )
 from src.infra import is_infrastructure_error
 from src.llm import LLMClient, LLMResult, OllamaProvider
@@ -134,9 +133,10 @@ def _object_schema(
 
 
 def _parameter_schema(family: str, model: ZooModel) -> dict[str, Any]:
-    fields = describe_parameter_space(family, model.estimator)
     specs = parameter_schema_fields(family, model)
-    return _object_schema(specs, list(fields))
+    schema = _object_schema(specs, [])
+    schema["minProperties"] = 1
+    return schema
 
 
 def parameter_schema_fields(
@@ -371,9 +371,11 @@ def _make_prompt(
                 "Give ONE concrete value per parameter, never a range. Use numeric "
                 "JSON values for numeric settings, not descriptive strings. For "
                 "change_model, omit parameters to use the already-evaluated model "
-                "or provide every tunable parameter with one concrete value. "
-                "For modify_member, name one existing ensemble member and provide "
-                "every tunable parameter for that member. Proposals are evaluated "
+                "or provide one or more tunable parameters; omitted fields retain "
+                "that model's current tuned values or zoo defaults. For modify_member, "
+                "name one existing ensemble member and provide one or more parameters; "
+                "omitted fields retain that member's actual current values. Proposals "
+                "are evaluated "
                 "on the same training-only CV folds; never use test-set results.\n"
                 f"Valid complete example:\n{json.dumps(example, ensure_ascii=False)}\n\n"
                 f"Planner context:\n{json.dumps(prompt_context, ensure_ascii=False, default=str)}"
@@ -519,6 +521,7 @@ def _candidate_from_action(
     CVResult | None,
     list[CVResult | None] | None,
     int | None,
+    dict[str, dict[str, Any]] | None,
 ]:
     action_type = action.get("type")
     families = set(family_results)
@@ -532,22 +535,23 @@ def _candidate_from_action(
             raise PlannerActionError("family must be one of the available model families.")
         base = family_results[family]
         if "parameters" not in action:
-            return [base.model], base, [base], None
+            return [base.model], base, [base], None, None
         parameters = action["parameters"]
         if not isinstance(parameters, dict) or not parameters:
             raise PlannerActionError("parameters must be a non-empty JSON object.")
-        valid, reason, normalized = validate_search_parameters(
+        valid, reason, merged = merge_search_parameters(
             family, base.model.estimator, parameters
         )
         if not valid:
             raise PlannerActionError(reason)
-        valid, reason = validate_warm_start_parameters(
-            family, base.model.estimator, normalized
+        estimator = clone(base.model.estimator).set_params(**merged)
+        return (
+            [replace(base.model, estimator=estimator)],
+            None,
+            None,
+            None,
+            {family: merged},
         )
-        if not valid:
-            raise PlannerActionError(reason)
-        estimator = clone(base.model.estimator).set_params(**normalized)
-        return [replace(base.model, estimator=estimator)], None, None, None
 
     if action_type == "change_features":
         if set(action) != {"type", "family", "changes"}:
@@ -566,7 +570,7 @@ def _candidate_from_action(
                 estimator=clone(base_model.estimator),
                 feature_config=config,
             )
-        ], None, None, None
+        ], None, None, None, None
 
     if action_type == "ensemble":
         if set(action) != {"type", "members"}:
@@ -589,6 +593,7 @@ def _candidate_from_action(
             [result.model for result in results],
             None,
             results,
+            None,
             None,
         )
 
@@ -618,22 +623,23 @@ def _candidate_from_action(
         if not isinstance(parameters, dict) or not parameters:
             raise PlannerActionError("parameters must be a non-empty JSON object.")
         member = current.models[member_index]
-        valid, reason, normalized = validate_search_parameters(
+        valid, reason, merged = merge_search_parameters(
             member.name, member.estimator, parameters
         )
         if not valid:
             raise PlannerActionError(reason)
-        valid, reason = validate_warm_start_parameters(
-            member.name, member.estimator, normalized
-        )
-        if not valid:
-            raise PlannerActionError(reason)
-        estimator = clone(member.estimator).set_params(**normalized)
+        estimator = clone(member.estimator).set_params(**merged)
         models = list(current.models)
         models[member_index] = replace(member, estimator=estimator)
         member_results: list[CVResult | None] = list(current.member_results)
         member_results[member_index] = None
-        return models, None, member_results, member_index
+        return (
+            models,
+            None,
+            member_results,
+            member_index,
+            {member.name: merged},
+        )
 
     if not isinstance(action_type, str):
         raise PlannerActionError("action.type must be a supported string.")
@@ -868,6 +874,7 @@ def run_planner(
                         "repair": repair,
                         "hypothesis": "",
                         "action": None,
+                        "evaluated_parameters": None,
                         "status": "",
                         "cv_score": None,
                         "accepted": False,
@@ -932,9 +939,11 @@ def run_planner(
                             known_cv,
                             candidate_member_results,
                             modified_member_index,
+                            evaluated_parameters,
                         ) = _candidate_from_action(
                             action, family_candidates, allow_ensemble, current
                         )
+                        attempt["evaluated_parameters"] = evaluated_parameters
                     except PlannerActionError as error:
                         attempt["status"] = "invalid_action"
                         fingerprint = _invalid_fingerprint(action, response.text)
@@ -964,8 +973,21 @@ def run_planner(
                         break
 
                     signature = _candidate_signature(candidate_models)
+                    if signature == current.signature:
+                        attempt["status"] = "no_op"
+                        attempt["no_op"] = True
+                        attempt["cv_score"] = current.cv.mean
+                        attempt["seconds"] = round(
+                            time.perf_counter() - llm_started, 3
+                        )
+                        attempts.append(attempt)
+                        progress(
+                            f"Planner iteration {iteration}: {attempt['status']} "
+                            f"({metric.name} {current.cv.mean:.4f})"
+                        )
+                        completed = True
+                        break
                     proposed_candidate = evaluated.get(signature)
-                    is_repeat = signature == current.signature
                     try:
                         if proposed_candidate is None and known_cv is not None:
                             known_members = candidate_member_results or [known_cv]
@@ -1074,7 +1096,7 @@ def run_planner(
                     candidate_cv = proposed_candidate.cv
                     attempt["cv_score"] = candidate_cv.mean
                     same_score = round(candidate_cv.mean, 6) == round(current.cv.mean, 6)
-                    if is_repeat or same_score:
+                    if same_score:
                         attempt["status"] = "no_op"
                         attempt["no_op"] = True
                     elif _beats(

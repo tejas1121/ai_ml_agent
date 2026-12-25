@@ -168,7 +168,9 @@ proposal is evaluated on the same training-only CV folds and is kept only when
 it improves the task's selection metric by the configured margin. The held-out
 test split is still scored once, after planning finishes. Actions can change a
 model or its parameters, adjust supported feature-engineering/encoding/scaling
-settings, try an ensemble, or modify one member of the current ensemble. Model
+settings, try an ensemble, or modify one member of the current ensemble.
+Hyperparameter actions accept partial updates; omitted values retain the
+model's current tuned parameters or zoo defaults. Model
 responses use an action JSON schema and an 8192-token context window; seeded
 requests use the shared response cache. Repeated identical prompts reuse cached
 responses. If Ollama or its configured model is unavailable, the planner is

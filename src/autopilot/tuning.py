@@ -141,15 +141,22 @@ def describe_parameter_space(name: str, estimator: Any) -> dict[str, str]:
 
 
 def validate_search_parameters(
-    name: str, estimator: Any, parameters: dict[str, Any]
+    name: str,
+    estimator: Any,
+    parameters: dict[str, Any],
+    *,
+    allow_partial: bool = False,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Validate planner values and return actionable, field-specific errors."""
     normalized = normalize_search_parameters(name, estimator, parameters)
     spaces = parameter_space(name, estimator)
+    if allow_partial and not normalized:
+        return False, "At least one search-space parameter must be provided.", normalized
     errors = []
     for field_name, spec in spaces.items():
         if field_name not in normalized:
-            errors.append(f"{field_name} is required")
+            if not allow_partial:
+                errors.append(f"{field_name} is required")
             continue
         value = normalized[field_name]
         original = parameters[field_name]
@@ -182,8 +189,30 @@ def validate_search_parameters(
 
     unknown = sorted(set(parameters) - set(spaces))
     if unknown:
-        errors.append(f"unsupported parameter(s): {unknown!r}")
+        message = f"Unknown parameter(s): {unknown!r}"
+        if allow_partial:
+            message += f"; allowed parameter names: {sorted(spaces)!r}"
+        errors.append(message)
     return not errors, "; ".join(errors), normalized
+
+
+def merge_search_parameters(
+    name: str, estimator: Any, parameters: dict[str, Any]
+) -> tuple[bool, str, dict[str, Any]]:
+    """Validate a partial update and merge it over the estimator's actual values."""
+    valid, reason, normalized = validate_search_parameters(
+        name, estimator, parameters, allow_partial=True
+    )
+    if not valid:
+        return False, reason, {}
+
+    current = estimator.get_params(deep=False)
+    merged = {
+        field_name: current[field_name]
+        for field_name in parameter_space(name, estimator)
+    }
+    merged.update(normalized)
+    return True, "", merged
 
 
 def suggest_parameters(
