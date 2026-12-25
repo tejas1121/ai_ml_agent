@@ -1,0 +1,319 @@
+"""The full AutoPilot run: one table in, a tested model and a leaderboard out.
+
+Order matters here. The target and task define the problem and are found on the
+whole table; then unusable rows are dropped, and the table is split. Everything
+after that (column decisions, features, model choice, tuning, ensemble) sees
+training rows only, and the chosen model is scored once on the test rows.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+
+from src.autopilot.clean import (
+    RemovedRows,
+    class_values,
+    drop_unusable_rows,
+    encode_target,
+    split_xy,
+)
+from src.autopilot.inspect import (
+    RARE_CLASS_ROWS,
+    DatasetReport,
+    infer_columns,
+    inspect_dataset,
+    normalize_frame,
+    target_as_model_input,
+)
+from src.autopilot.models import (
+    TASK_METRICS,
+    CVResult,
+    FoldData,
+    Leaderboard,
+    LeaderboardRow,
+    ZooModel,
+    average_results,
+    clearly_better,
+    cross_validate_model,
+    final_pipeline,
+    model_zoo,
+    predict_scores,
+)
+from src.autopilot.pipeline import save_pipeline
+from src.autopilot.target import TargetResult, detect_target, detect_task_type
+from src.autopilot.tuning import TRIAL_LIMIT, TuningResult, tune_models, tuning_summary
+
+MIN_ROWS = 30
+ENSEMBLE_SIZE = 3
+
+
+@dataclass
+class ModellingTable:
+    """Usable rows, before the split, with a parsed target."""
+
+    frame: pd.DataFrame
+    target: str
+    task: str
+    removed: RemovedRows
+    detection: TargetResult
+
+
+@dataclass
+class SearchResult:
+    """Everything decided from the training rows."""
+
+    report: DatasetReport
+    X: pd.DataFrame
+    y: np.ndarray
+    target_info: dict[str, Any]
+    chosen: list[ZooModel]            # one model, or several to average
+    chosen_cv: CVResult
+    leaderboard: Leaderboard
+    tuning: list[TuningResult]
+    ensemble_note: str
+
+
+@dataclass
+class AutoMLResult:
+    """A finished run: the fitted pipeline, leaderboard and run details."""
+
+    pipeline: Pipeline
+    search: SearchResult
+    details: dict[str, Any]
+
+    @property
+    def leaderboard(self) -> Leaderboard:
+        return self.search.leaderboard
+
+    def save(self, folder: str | Path) -> list[Path]:
+        """Write the pipeline, leaderboard and run details, replacing an earlier run."""
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        s = self.search
+        metric, secondary = TASK_METRICS[s.report.task]
+        written = list(save_pipeline(
+            folder / "pipeline.joblib", self.pipeline, s.report, s.target_info, s.X, s.y,
+            {m.name: m.config for m in s.chosen} if len(s.chosen) > 1 else s.chosen[0].config,
+            {metric.name: s.chosen_cv.scores, secondary.name: s.chosen_cv.secondary},
+        ))
+        csv, text, details = (folder / n for n in ("leaderboard.csv", "leaderboard.txt", "run.json"))
+        s.leaderboard.to_csv(csv)
+        text.write_text(s.leaderboard.to_text() + "\n", encoding="utf-8")
+        details.write_text(json.dumps(self.details, indent=2, ensure_ascii=False, default=str),
+                           encoding="utf-8")
+        return [*written, csv, text, details]
+
+
+def prepare_table(
+    df: pd.DataFrame, target: str | None = None, task: str | None = None, test_size: float = 0.2
+) -> ModellingTable:
+    """Find the target and task, then drop and count rows that cannot be used.
+
+    Duplicates must go before the split: a copy in both parts would let the
+    test score reward memorized rows.
+    """
+    df = normalize_frame(df)
+    infos = infer_columns(df)
+    usable = [c for c in df.columns if infos[c].kind in {"numeric", "boolean", "categorical"}]
+    detection = detect_target(df, user_target=target,
+                              candidate_columns=usable if target is None else None)
+    target = detection.target
+    task = detect_task_type(df[target], user_task=task, column_kind=infos[target].kind).task_type
+    labels = target_as_model_input(df[target], infos[target], task)
+    if labels.notna().sum() < 0.9 * df[target].notna().sum():
+        raise ValueError(f"Target {target!r} is mostly non-numeric; it cannot be a regression target.")
+
+    # a class needs RARE_CLASS_ROWS rows left for cross-validation after the split
+    min_class_rows = RARE_CLASS_ROWS
+    while min_class_rows - math.ceil(min_class_rows * test_size) < RARE_CLASS_ROWS:
+        min_class_rows += 1
+    frame, labels, removed = drop_unusable_rows(
+        df, target, labels, task, min_class_rows=min_class_rows
+    )
+    if len(frame) < MIN_ROWS:
+        raise ValueError(f"Only {len(frame)} usable rows remain; at least {MIN_ROWS} are needed.\n"
+                         + removed.to_text())
+    if task != "regression":
+        n_classes = labels.nunique()
+        if n_classes < 2:
+            raise ValueError("Fewer than two classes remain; cannot train.\n" + removed.to_text())
+        if n_classes == 2:
+            task = "binary"
+    frame = frame.assign(**{target: labels}).reset_index(drop=True)
+    return ModellingTable(frame, target, task, removed, detection)
+
+
+def holdout_split(table: ModellingTable, test_size: float = 0.2,
+                  seed: int = 0) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Split rows into train and test, stratified by class for classification."""
+    stratify = None if table.task == "regression" else table.frame[table.target].astype(str)
+    train, test = train_test_split(table.frame, test_size=test_size, random_state=seed,
+                                   stratify=stratify)
+    return train.reset_index(drop=True), test.reset_index(drop=True)
+
+
+def search_models(
+    train: pd.DataFrame,
+    target: str,
+    task: str,
+    *,
+    seed: int = 0,
+    folds: int = 5,
+    max_trials: int = 30,
+    time_budget: float | None = 300,
+    tune_top: int = 3,
+    ensemble: bool = True,
+    drop_columns: Iterable[str] = (),
+    keep_columns: Iterable[str] = (),
+    zoo: list[ZooModel] | None = None,
+    progress: Callable[[str], None] = lambda message: None,
+) -> SearchResult:
+    """Choose a model using training rows only."""
+    report = inspect_dataset(train, target=target, task=task,
+                             drop_columns=drop_columns, keep_columns=keep_columns)
+    X, y, target_info = split_xy(train, report)
+    data = FoldData(report, X, y, folds, seed)
+    metric, _ = TASK_METRICS[task]
+    board = Leaderboard(task)
+
+    defaults: dict[str, CVResult] = {}
+    for model in zoo if zoo is not None else model_zoo(task, seed, len(X)):
+        try:
+            defaults[model.name] = cross_validate_model(model, data)
+            progress(f"{model.name}: CV {metric.name} {defaults[model.name].mean:.4f}")
+        except Exception as error:  # noqa: BLE001 - one broken model must not end the run
+            message = f"{type(error).__name__}: {error}".splitlines()[0]
+            board.rows.append(LeaderboardRow(model.name, status="failed", error=message))
+            progress(f"{model.name}: FAILED ({message})")
+    if not defaults:
+        raise RuntimeError("Every model failed:\n" + board.to_text())
+
+    def ranked(results: Iterable[CVResult]) -> list[CVResult]:
+        return sorted(results, key=lambda r: metric.best_first(r.mean))
+
+    tuning: list[TuningResult] = []
+    if max_trials > 0:
+        top = ranked(defaults.values())[:tune_top]
+        progress(f"Tuning {', '.join(r.model.name for r in top)}")
+        tuning = tune_models(top, data, max_trials, time_budget, seed)
+    tuned = {t.model: t for t in tuning}
+    final = {name: tuned[name].best if name in tuned else result
+             for name, result in defaults.items()}
+
+    for name, result in final.items():
+        info = tuned.get(name)
+        board.rows.append(LeaderboardRow(
+            name, "tuned" if info and info.improved else "default",
+            cv_mean=result.mean, cv_std=result.std, default_cv_mean=defaults[name].mean,
+            cv_secondary=float(np.mean(result.secondary)), fit_seconds=result.fit_seconds,
+            trials=info.trials if info else 0,
+        ))
+
+    best = ranked(final.values())
+    chosen, chosen_cv, note = [best[0].model], best[0], "Ensemble: not tried."
+    if ensemble and len(best) >= 2:
+        members = best[:ENSEMBLE_SIZE]
+        average = average_results(members, data)
+        board.rows.append(LeaderboardRow(
+            average.model.name, "ensemble", cv_mean=average.mean, cv_std=average.std,
+            cv_secondary=float(np.mean(average.secondary)), fit_seconds=average.fit_seconds,
+        ))
+        used = clearly_better(average.mean, best[0].mean, metric)
+        if used:
+            chosen, chosen_cv = [m.model for m in members], average
+        note = (f"Ensemble: {'used' if used else 'not used'}; CV {metric.name} {average.mean:.4f} "
+                f"against {best[0].mean:.4f} for {best[0].model.name}.")
+        progress(note)
+    next(r for r in board.rows if r.model == chosen_cv.model.name).selected = True
+    board.tuning_summary = tuning_summary(tuning, max_trials, time_budget) + "\n" + note
+    return SearchResult(report, X, y, target_info, chosen, chosen_cv, board, tuning, note)
+
+
+def score_on_test(pipeline: Pipeline, test: pd.DataFrame,
+                  search: SearchResult) -> tuple[float, float]:
+    """Score the final pipeline on the held-out rows. Called once per run."""
+    report = search.report
+    info = report.column(report.target)
+    labels = target_as_model_input(test[report.target], info, report.task)
+    if report.task == "regression":
+        y = labels.to_numpy(dtype=float)
+    else:
+        y = encode_target(class_values(labels, info), search.target_info["classes"])
+    predictions = predict_scores(pipeline, test, report.task)
+    primary, secondary = TASK_METRICS[report.task]
+    return float(primary.score(y, predictions)), float(secondary.score(y, predictions))
+
+
+def run_automl(
+    df: pd.DataFrame,
+    target: str | None = None,
+    task: str | None = None,
+    *,
+    seed: int = 0,
+    test_size: float = 0.2,
+    progress: Callable[[str], None] = lambda message: None,
+    **search_options: Any,
+) -> AutoMLResult:
+    """Run the whole flow. ``search_options`` are those of ``search_models``."""
+    start = time.perf_counter()
+    table = prepare_table(df, target, task, test_size)
+    train, test = holdout_split(table, test_size, seed)
+    progress(f"Target {table.target!r} ({table.task}); {len(train)} training and "
+             f"{len(test)} test rows")
+
+    search = search_models(train, table.target, table.task, seed=seed, progress=progress,
+                           **search_options)
+    pipeline = final_pipeline(search.report, search.chosen).fit(search.X, search.y)
+    test_score, test_secondary = score_on_test(pipeline, test, search)
+
+    board = search.leaderboard
+    board.removed = table.removed
+    row = next(r for r in board.rows if r.selected)
+    row.test_score, row.test_secondary = test_score, test_secondary
+    metric, secondary = TASK_METRICS[table.task]
+    details = {
+        "target": table.target,
+        "target_reason": table.detection.reason,
+        "target_needs_confirmation": table.detection.needs_confirmation,
+        "task": table.task,
+        "classes": search.target_info["classes"],
+        "rows_received": len(df) + int(df.attrs.get("empty_rows_dropped", 0)),
+        "rows_removed_before_split": {**asdict(table.removed), "total": table.removed.total},
+        "train_rows": len(train),
+        "test_rows": len(test),
+        "columns_dropped": {c.name: c.reason for c in search.report.dropped()},
+        "seed": seed,
+        "test_size": test_size,
+        "search_options": {k: v for k, v in search_options.items() if k != "zoo"},
+        "selection_metric": metric.name,
+        "selected": row.model,
+        "selected_parameters": {m.name: _changed_parameters(m) for m in search.chosen},
+        "cv": {metric.name: row.cv_mean, "std": row.cv_std, secondary.name: row.cv_secondary},
+        "test": {metric.name: test_score, secondary.name: test_secondary},
+        "tuning": [{"model": t.model, "stopped_by": t.stopped_by, "trials": t.trials,
+                    "failed_trials": t.failed_trials, "seconds": round(t.seconds, 2),
+                    "improved": t.improved, "best_parameters": t.best_parameters}
+                   for t in search.tuning],
+        "reproducible_from_seed": all(t.stopped_by == TRIAL_LIMIT for t in search.tuning),
+        "ensemble": search.ensemble_note,
+        "warnings": table.detection.warnings + search.report.warnings,
+        "seconds": round(time.perf_counter() - start, 1),
+    }
+    return AutoMLResult(pipeline, search, details)
+
+
+def _changed_parameters(model: ZooModel) -> dict[str, Any]:
+    """Settings that differ from the estimator's library defaults."""
+    current = model.estimator.get_params()
+    library = type(model.estimator)().get_params()
+    return {k: v for k, v in current.items() if k not in library or library[k] != v}

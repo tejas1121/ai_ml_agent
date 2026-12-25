@@ -1,0 +1,76 @@
+"""Run AutoPilot end to end: clean, engineer features, choose and tune a model, test it once.
+
+Examples (from the repository root):
+
+    .\\.venv\\Scripts\\python.exe scripts\\run_autopilot.py my_data.csv --target churn
+    .\\.venv\\Scripts\\python.exe scripts\\run_autopilot.py house.csv --target price --time-budget 120
+
+For benchmark runs that must repeat exactly, let the trial limit end tuning:
+
+    .\\.venv\\Scripts\\python.exe scripts\\run_autopilot.py my_data.csv --max-trials 20 --time-budget 0
+
+Output goes to results/demo/<file name>/ and replaces an earlier run of the same file.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from scripts.export_pipeline import check_output_path  # noqa: E402
+from src.autopilot import load_table, run_automl  # noqa: E402
+
+
+def _not_negative(text: str) -> float:
+    value = float(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return value
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("path", type=Path, help="CSV, TSV, Excel, Parquet or JSON file")
+    parser.add_argument("--target", help="target column (guessed if omitted)")
+    parser.add_argument("--task", choices=["binary", "multiclass", "regression"])
+    parser.add_argument("--time-budget", type=_not_negative, default=300,
+                        help="seconds for tuning; the model zoo itself always runs in full; "
+                             "0 = no limit (default 300)")
+    parser.add_argument("--max-trials", type=lambda t: int(_not_negative(t)), default=30,
+                        help="tuning trials per model; 0 skips tuning (default 30)")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--no-ensemble", action="store_true", help="only consider single models")
+    parser.add_argument("--drop", nargs="*", default=[], help="columns to exclude")
+    parser.add_argument("--keep", nargs="*", default=[], help="columns to keep even if flagged")
+    parser.add_argument("--out", type=Path, help="output folder")
+    args = parser.parse_args(argv)
+
+    name = re.sub(r"[^\w.-]+", "_", args.path.stem)
+    out = (args.out or PROJECT_ROOT / "results" / "demo" / name).resolve()
+    check_output_path(out)
+
+    result = run_automl(
+        load_table(args.path), args.target, args.task, seed=args.seed,
+        max_trials=args.max_trials, time_budget=args.time_budget or None,
+        ensemble=not args.no_ensemble, drop_columns=args.drop, keep_columns=args.keep,
+        progress=lambda message: print(message, flush=True),
+    )
+    for warning in result.details["warnings"]:
+        print(f"  ! {warning}")
+    for column, reason in result.details["columns_dropped"].items():
+        print(f"  - column {column!r} not used: {reason}")
+    print("\n" + result.leaderboard.to_text() + "\n")
+    for path in result.save(out):
+        print(f"Wrote {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    raise SystemExit(main())

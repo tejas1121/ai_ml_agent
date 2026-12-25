@@ -9,3 +9,4 @@ pyyaml
 tqdm
 scipy
 openpyxl
+optuna

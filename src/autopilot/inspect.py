@@ -214,8 +214,11 @@ def normalize_frame(df: pd.DataFrame, drop_empty_rows: bool = True) -> pd.DataFr
             df[col] = s
     if not drop_empty_rows:
         return df
-    df = df.dropna(how="all")
-    return df.reset_index(drop=True)
+    n_rows, already_dropped = len(df), df.attrs.get("empty_rows_dropped", 0)
+    df = df.dropna(how="all").reset_index(drop=True)
+    # remembered so that later reports can count rows removed while loading
+    df.attrs["empty_rows_dropped"] = already_dropped + n_rows - len(df)
+    return df
 
 
 def _read_csv_robust(path: Path) -> pd.DataFrame:

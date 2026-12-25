@@ -165,6 +165,42 @@ keeps the basic pipeline unless the engineered one scores better.
   `report.column(name).dayfirst = True` to change that.
 - `.joblib` files need the same library versions; a mismatch gives a warning.
 
+## Phase 4 part 1: modeling (25 Dec 2026)
+
+- Full pytest suite: **169 passed, 8 subtests passed**; AutoPilot coverage **95%**
+  (`models.py` 99%, `automl.py` 99%, `tuning.py` 100%).
+- Phase 2 verifier 12/12, Phase 3 verifier 10/10 with unchanged scores, frozen
+  hashes 10/10, no diff in `results/` or the v1 modules.
+
+What the tests establish:
+
+- **Test rows:** replacing every test-row feature with nonsense changes the test score
+  and nothing else (same CV scores, parameters, columns and choice). Scoring happens once.
+- **Target-based features:** interactions, target encoding and frequency encoding are
+  refitted in every fold. Changing the target of a validation fold leaves that fold's
+  features identical. Cached folds score the same as refitting the whole pipeline.
+- **v1 settings:** the classifiers are compared with the code strings in `src/zoo.py`.
+- **Reproducibility:** two runs with one seed and no time limit agree exactly.
+
+| table | selected | CV | test | rows removed | tuning stopped by |
+| --- | --- | --- | --- | --- | --- |
+| phoneme (25 s budget) | extra trees | ROC-AUC 0.9645 | 0.9650 | 9 duplicates | time budget |
+| iris (run twice, identical) | random forest | macro F1 0.9570 | 0.9327 | 1 duplicate | trial limit |
+| messy customers (random target) | gradient boosting | ROC-AUC 0.5015 | 0.4734 | 30 duplicates | trial limit |
+
+These are single splits with little tuning, meant as checks of the flow, not as benchmark results.
+
+### Known limits
+
+- Column types, the leakage screen and the choice between one-hot and target encoding are
+  decided once on the training split, not per fold. The leakage screen looks at the target.
+  Test rows are never involved, so the test score is unaffected; CV can be slightly optimistic.
+- The CV score of the selected model is the best of many, so it is optimistic. Report the test score.
+- The time budget covers tuning only. The seven default models always run, and CatBoost
+  dominates that time on larger tables.
+- Phase 4 drops duplicates before the split; the frozen Stage I splits did not. AUCs on the
+  same dataset are therefore not from identical rows.
+
 ## Recommended follow-up
 
 The reported AutoPilot regressions are fixed and covered. Populate the local

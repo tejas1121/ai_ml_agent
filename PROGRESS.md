@@ -52,14 +52,18 @@ Try it:
 - `scripts/export_pipeline.py` (command line) and `scripts/verify_data_engineering.py` (10 tables)
 - 37 new tests; bug log and results in `VERIFICATION.md`
 
+### Step 3: modeling, Phase 4 part 1 (25 Dec 2026)
+- `src/autopilot/models.py`: seven models per task (v1 classifier settings kept), metrics,
+  fold-wise evaluation, averaging ensemble, leaderboard
+- `src/autopilot/tuning.py`: Optuna tuning with a trial limit and a time budget
+- `src/autopilot/automl.py`: the full run with a holdout that is scored once
+- `scripts/run_autopilot.py`: command line; output in `results/demo/<file name>/`
+- 44 new tests; details in `VERIFICATION.md`
+
 ## Remaining
 
-2. Model zoo for every task (binary / multiclass / regression) with the right
-   metric, a leaderboard, and a held-out test split.
-3. Hyperparameter tuning (Optuna) on the top models.
 4. LLM agent + experiment memory as the improvement stage on top of the tuned best
    (generalise the Stage I agent to multiclass and regression).
-5. Ensembling of the best candidates.
 6. Results: feature importance, plain-English explanation, downloadable model
    (.joblib), PDF/HTML report.
 7. Streamlit web app: upload, live progress, leaderboard, download.

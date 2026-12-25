@@ -27,6 +27,8 @@ from src.autopilot.inspect import (
 )
 from src.autopilot.clean import TableCleaner, build_preprocessor, prepare_xy, split_xy
 from src.autopilot.features import FeatureConfig
+from src.autopilot.automl import AutoMLResult, run_automl
+from src.autopilot.models import Leaderboard, model_zoo
 from src.autopilot.pipeline import (
     PipelineBundle,
     build_pipeline,
@@ -45,9 +47,11 @@ from src.autopilot.target import (
 )
 
 __all__ = [
+    "AutoMLResult",
     "ColumnInfo",
     "DatasetReport",
     "FeatureConfig",
+    "Leaderboard",
     "PipelineBundle",
     "QualityReport",
     "TableCleaner",
@@ -64,7 +68,9 @@ __all__ = [
     "inspect_dataset",
     "load_pipeline",
     "load_table",
+    "model_zoo",
     "prepare_xy",
+    "run_automl",
     "save_pipeline",
     "split_xy",
 ]
