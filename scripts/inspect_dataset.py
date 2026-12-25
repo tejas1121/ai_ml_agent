@@ -19,40 +19,35 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.autopilot import build_preprocessor, inspect_dataset, load_table, prepare_xy  # noqa: E402
+from src.autopilot import (  # noqa: E402
+    FeatureConfig,
+    build_pipeline,
+    evaluate_pipeline,
+    inspect_dataset,
+    load_table,
+    split_xy,
+)
 from src.output_safety import guard_output_path  # noqa: E402
 
 
 def quick_check(df, report) -> str:
     """Fit the cleaning pipeline with one default model in 5-fold CV."""
     from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
-    from sklearn.model_selection import KFold, StratifiedKFold, cross_validate
-    from sklearn.pipeline import Pipeline
 
-    X, y, info = prepare_xy(df, report)
-    if report.task == "regression":
-        model = HistGradientBoostingRegressor(random_state=0)
-        cv = KFold(5, shuffle=True, random_state=0)
-        scoring = {"r2": "r2", "rmse": "neg_root_mean_squared_error"}
-    else:
-        model = HistGradientBoostingClassifier(random_state=0)
-        cv = StratifiedKFold(5, shuffle=True, random_state=0)
-        scoring = {"roc_auc": "roc_auc" if report.task == "binary" else "roc_auc_ovr_weighted",
-                   "balanced_accuracy": "balanced_accuracy"}
-    pipe = Pipeline([("prep", build_preprocessor(report)), ("model", model)])
+    X, y, info = split_xy(df, report)
+    model = (HistGradientBoostingRegressor if report.task == "regression"
+             else HistGradientBoostingClassifier)(random_state=0)
+    pipe = build_pipeline(report, model, FeatureConfig.basic())
     start = time.perf_counter()
-    scores = cross_validate(pipe, X, y, cv=cv, scoring=scoring, error_score="raise")
+    scores = evaluate_pipeline(pipe, X, y, report.task)
     seconds = time.perf_counter() - start
     pipe.fit(X, y)
-    n_features = pipe.named_steps["prep"].transform(X.head(5)).shape[1]
+    n_features = pipe[:-1].transform(X.head(5)).shape[1]
     lines = ["", "QUICK CHECK (cleaning pipeline + default gradient boosting, 5-fold CV)", "-" * 60]
     for note in info["notes"]:
         lines.append(f"- {note}")
     lines.append(f"- rows used: {info['n_rows']}, model input features after cleaning: {n_features}")
-    for key in scoring:
-        vals = scores[f"test_{key}"]
-        if key == "rmse":
-            vals = -vals
+    for key, vals in scores.items():
         lines.append(f"- {key}: {vals.mean():.4f} (+/- {vals.std():.4f})")
     lines.append(f"- time: {seconds:.1f} s")
     return "\n".join(lines)

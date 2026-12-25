@@ -8,7 +8,7 @@ from typing import Any
 
 import pandas as pd
 
-from src.autopilot.target import TaskType
+from src.autopilot.target import TaskType, class_labels_as_strings
 
 OUTLIER_SAMPLE_ROWS = 200_000
 OUTLIER_SAMPLE_SEED = 0
@@ -28,6 +28,8 @@ class QualityReport:
     constant_columns: list[str]
     near_constant_columns: list[str]
     high_cardinality_categorical_columns: list[str]
+    id_like_columns: list[str]
+    free_text_columns: list[str]
     class_counts: dict[str, int] | None
     minority_percent: float | None
     target_skewness: float | None
@@ -65,6 +67,10 @@ class QualityReport:
                 "High-cardinality categorical: "
                 f"{', '.join(self.high_cardinality_categorical_columns)}."
             )
+        if self.id_like_columns:
+            lines.append(f"ID-like columns: {', '.join(self.id_like_columns)}.")
+        if self.free_text_columns:
+            lines.append(f"Free-text columns: {', '.join(self.free_text_columns)}.")
         if self.class_counts is not None:
             lines.append(
                 f"Classes: {self.class_counts}; minority {self.minority_percent:.1f}%."
@@ -95,7 +101,7 @@ def build_quality_report(
     task_type: TaskType,
 ) -> QualityReport:
     """Measure missingness, duplicates, feature anomalies, and target balance."""
-    from src.autopilot.inspect import ID_NAME, _snake, infer_column, parse_numeric
+    from src.autopilot.inspect import ID_NAME, _snake, infer_columns, parse_numeric
 
     if not isinstance(df, pd.DataFrame):
         raise TypeError("df must be a pandas DataFrame.")
@@ -129,12 +135,20 @@ def build_quality_report(
     constant_columns: list[str] = []
     near_constant_columns: list[str] = []
     high_cardinality_categorical_columns: list[str] = []
+    id_like_columns: list[str] = []
+    free_text_columns: list[str] = []
 
+    infos = infer_columns(df)
     for column in df.columns:
         if column == target_col:
             continue
         series = df[column]
-        info = infer_column(series)
+        info = infos[column]
+        is_id_like = info.kind == "id" or bool(ID_NAME.search(_snake(str(column))))
+        if is_id_like:
+            id_like_columns.append(str(column))
+        if info.kind == "text" and not is_id_like:
+            free_text_columns.append(str(column))
         if info.kind == "constant":
             constant_columns.append(str(column))
         elif info.kind != "empty" and n_rows:
@@ -142,7 +156,6 @@ def build_quality_report(
             if not value_counts.empty and value_counts.iloc[0] / n_rows >= NEAR_CONSTANT_RATIO:
                 near_constant_columns.append(str(column))
 
-        is_id_like = bool(ID_NAME.search(_snake(str(column))))
         if info.kind == "categorical" and not is_id_like:
             non_null_count = int(series.notna().sum())
             unique_ratio = info.n_unique / non_null_count if non_null_count else 0.0
@@ -175,14 +188,26 @@ def build_quality_report(
             if math.isfinite(skewness):
                 target_skewness = skewness
     elif not target.empty:
-        counts = target.astype(str).value_counts()
+        counts = class_labels_as_strings(target).value_counts()
         class_counts = {str(label): int(count) for label, count in counts.items()}
         minority_percent = float(counts.min() / counts.sum() * 100)
 
-    warnings: list[str] = []
-    for column, percent in missing_percent_by_column.items():
-        if percent > 0:
-            warnings.append(f"Column {column!r} is {percent:.0f}% missing.")
+    high_missing_warnings = [
+        (column, percent)
+        for column, percent in missing_percent_by_column.items()
+        if percent >= 30
+    ]
+    other_missing_warnings = [
+        (column, percent)
+        for column, percent in missing_percent_by_column.items()
+        if 0 < percent < 30
+    ]
+    warnings = [
+        f"Column {column!r} is {percent:.0f}% missing."
+        for column, percent in sorted(
+            high_missing_warnings, key=lambda item: item[1], reverse=True
+        )
+    ]
     if duplicate_rows:
         warnings.append(
             f"{duplicate_rows} exact duplicate row(s) ({duplicate_percent:.1f}%) were found."
@@ -192,12 +217,26 @@ def build_quality_report(
             f"Outlier statistics use a fixed-seed random sample of "
             f"{OUTLIER_SAMPLE_ROWS:,} rows (seed {OUTLIER_SAMPLE_SEED})."
         )
+    mild_outlier_rates = [
+        float(values["percent"])
+        for values in outliers_by_column.values()
+        if 0 < float(values["percent"]) <= 5
+    ]
     for column, values in outliers_by_column.items():
-        if values["count"]:
+        if float(values["percent"]) > 5:
             warnings.append(
                 f"Column {column!r} has {values['count']} IQR outlier(s) "
                 f"({values['percent']:.1f}% of checked values)."
             )
+    if mild_outlier_rates:
+        warnings.append(
+            f"Mild outliers in {len(mild_outlier_rates)} columns "
+            f"(max {max(mild_outlier_rates):.1f}%)."
+        )
+    warnings.extend(
+        f"Column {column!r} is {percent:.0f}% missing."
+        for column, percent in other_missing_warnings
+    )
     for column in constant_columns:
         warnings.append(f"Column {column!r} is constant.")
     for column in near_constant_columns:
@@ -220,6 +259,8 @@ def build_quality_report(
         constant_columns=constant_columns,
         near_constant_columns=near_constant_columns,
         high_cardinality_categorical_columns=high_cardinality_categorical_columns,
+        id_like_columns=id_like_columns,
+        free_text_columns=free_text_columns,
         class_counts=class_counts,
         minority_percent=minority_percent,
         target_skewness=target_skewness,
