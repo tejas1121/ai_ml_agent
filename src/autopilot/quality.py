@@ -101,7 +101,7 @@ def build_quality_report(
     task_type: TaskType,
 ) -> QualityReport:
     """Measure missingness, duplicates, feature anomalies, and target balance."""
-    from src.autopilot.inspect import ID_NAME, _snake, infer_column, parse_numeric
+    from src.autopilot.inspect import ID_NAME, _snake, infer_columns, parse_numeric
 
     if not isinstance(df, pd.DataFrame):
         raise TypeError("df must be a pandas DataFrame.")
@@ -138,11 +138,12 @@ def build_quality_report(
     id_like_columns: list[str] = []
     free_text_columns: list[str] = []
 
+    infos = infer_columns(df)
     for column in df.columns:
         if column == target_col:
             continue
         series = df[column]
-        info = infer_column(series)
+        info = infos[column]
         is_id_like = info.kind == "id" or bool(ID_NAME.search(_snake(str(column))))
         if is_id_like:
             id_like_columns.append(str(column))

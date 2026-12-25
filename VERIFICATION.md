@@ -92,6 +92,79 @@ matches `HEAD` with no diff.
 | `src/evaluate_final.py` | `D379E8E36ACF6809645C7BA0941019FF623B1E23CC100407C62C0BC3BB1195D2` | pass |
 | `src/train_only.py` | `980FF6A9D51A254F443928F2A37165B3354C2E73FED0D5F1D3C37902476CF3EF` | pass |
 
+## Phase 3: data engineering (25 Dec 2026)
+
+- Full pytest suite: **125 passed, 8 subtests passed** (92 before the target-detection
+  fixes, bugs 9 to 11 below, when AutoPilot coverage was measured at **93%**:
+  `features.py` 98%, `pipeline.py` 96%, `clean.py` 96%).
+- `scripts/verify_autopilot.py` still matches 12/12 with the same feature counts as above.
+- All 10 frozen SHA-256 hashes match, and `results/` has no diff.
+- Leakage check: with a purely random target, 5-fold AUC stays within 0.06 of 0.5
+  with target encoding and supervised interactions switched on.
+
+### Messy-table results
+
+`scripts/verify_data_engineering.py`, 5-fold CV mean ± std, default models.
+"Basic" is cleaning and encoding only.
+
+| table | model | metric | basic | engineered | change | columns |
+| --- | --- | --- | --- | --- | --- | --- |
+| messy churn table | tree | roc_auc | 0.559 ± 0.134 | 0.517 ± 0.134 | -0.041 | 8 → 77 |
+| messy churn table | linear | roc_auc | 0.584 ± 0.093 | 0.594 ± 0.078 | +0.010 | 8 → 77 |
+| dd/mm date pairs | tree | roc_auc | 0.722 ± 0.022 | 0.812 ± 0.023 | +0.090 | 3 → 22 |
+| dd/mm date pairs | linear | roc_auc | 0.759 ± 0.026 | 0.863 ± 0.018 | +0.104 | 3 → 22 |
+| blank and shouted reviews | tree | roc_auc | 0.627 ± 0.033 | 0.799 ± 0.028 | +0.171 | 2 → 57 |
+| blank and shouted reviews | linear | roc_auc | 0.673 ± 0.035 | 0.831 ± 0.032 | +0.158 | 2 → 57 |
+| price = area x rate | tree | r2 | 0.809 ± 0.018 | 0.805 ± 0.024 | -0.004 | 3 → 6 |
+| price = area x rate | linear | r2 | 0.668 ± 0.049 | 0.702 ± 0.041 | +0.034 | 3 → 6 |
+| 300 misspelled shops | tree | roc_auc | 0.738 ± 0.014 | 0.733 ± 0.012 | -0.006 | 3 → 9 |
+| 300 misspelled shops | linear | roc_auc | 0.814 ± 0.015 | 0.813 ± 0.014 | -0.000 | 3 → 9 |
+| imbalanced, duplicates, inf | tree | roc_auc | 0.983 ± 0.016 | 0.989 ± 0.006 | +0.006 | 2 → 6 |
+| imbalanced, duplicates, inf | linear | roc_auc | 0.583 ± 0.089 | 0.993 ± 0.007 | +0.409 | 2 → 6 |
+| 40 rows | tree | roc_auc | 0.500 ± 0.000 | 0.500 ± 0.000 | +0.000 | 3 → 13 |
+| 40 rows | linear | roc_auc | 0.762 ± 0.183 | 0.738 ± 0.179 | -0.025 | 3 → 13 |
+| breast cancer (clean) | tree | roc_auc | 0.994 ± 0.005 | 0.995 ± 0.004 | +0.001 | 30 → 35 |
+| breast cancer (clean) | linear | roc_auc | 0.996 ± 0.004 | 0.996 ± 0.004 | +0.000 | 30 → 35 |
+| wine (clean) | tree | roc_auc | 0.999 ± 0.001 | 0.999 ± 0.001 | -0.000 | 13 → 17 |
+| wine (clean) | linear | roc_auc | 1.000 ± 0.000 | 1.000 ± 0.000 | +0.000 | 13 → 17 |
+| diabetes (clean) | tree | r2 | 0.398 ± 0.141 | 0.404 ± 0.098 | +0.006 | 10 → 18 |
+| diabetes (clean) | linear | r2 | 0.490 ± 0.091 | 0.489 ± 0.090 | -0.001 | 10 → 18 |
+
+The large gains are on synthetic tables built to contain date, text or product
+signal: they show that the features work, not how much they help on real data.
+On the clean built-in datasets the change is about zero, and on small or noisy
+tables the extras can hurt slightly, so `export_pipeline.py` compares both and
+keeps the basic pipeline unless the engineered one scores better.
+
+### Bugs found and fixed
+
+| # | bug | effect | fix |
+| --- | --- | --- | --- |
+| 1 | `dd/mm/yyyy` parsed value by value: 01/02/2020 as 2 Jan, 13/02/2020 as 13 Feb | wrong dates in one column | one day/month order per column, stored in the report; warning when it cannot be determined |
+| 2 | dates with mixed time zones gave an object column | date features crashed | everything converted to UTC without a zone |
+| 3 | duplicate rows made an ID column look non-unique | `customer_id` was used as a text feature | column types inferred from distinct rows |
+| 4 | infinite values | inspection crashed (`qcut`) | treated as missing |
+| 5 | a CV fold with no usable words | TF-IDF crashed (empty vocabulary) | `SafeTfidfVectorizer` returns no columns |
+| 6 | lists or dicts inside JSON cells | cannot be hashed for duplicate checks | converted to text |
+| 7 | an unknown value in a yes/no column | `KeyError` | treated as missing |
+| 8 | extreme outliers on both sides cancel in the skewness | new auto scaler squashed ordinary rows to about 0 | heavy-tail check, then robust scaling |
+| 9 | the penalty for continuous columns cancelled the last-column signal | diabetes picked `s6`, not `progression` | without any name hint, a continuous last column scores 7.5; more regression names recognized |
+| 10 | a numeric target whose values are all different counted as an ID | detection failed with "no suitable target" | numeric columns are IDs only by name or when they are consecutive whole numbers |
+| 11 | targets stored as text such as `$1,200` or `Rs. 45,000` were not read as numbers | another column was picked, or the task became multiclass | target and task detection parse numeric text; `Rs`, `INR`, `USD`, `EUR`, `GBP` and `/-` are understood; unreadable values are reported |
+
+### Known limits
+
+- With no name hint, a whole-number column with few values (such as `rooms`) still
+  beats a continuous last column, because Wine's `cultivar` looks exactly the same.
+  Such guesses are marked low confidence and ask for confirmation.
+- Numbers use a point for decimals. European text such as `"1.200,50"` is misread as 1.2005.
+
+- Column types and the leakage screen are decided on the table passed to
+  `inspect_dataset`. For a held-out test split (Phase 4), inspect the training part only.
+- Dates that are ambiguous throughout are read as month/day, with a warning; set
+  `report.column(name).dayfirst = True` to change that.
+- `.joblib` files need the same library versions; a mismatch gives a warning.
+
 ## Recommended follow-up
 
 The reported AutoPilot regressions are fixed and covered. Populate the local

@@ -25,6 +25,7 @@ from src.autopilot.target import (
     class_labels_as_strings,
     detect_target,
     detect_task_type,
+    is_sequential_integers,
 )
 
 if TYPE_CHECKING:
@@ -53,6 +54,11 @@ RARE_CLASS_ROWS = 5           # classes with fewer rows cannot be stratified in 
 LEAK_SAMPLE_ROWS = 50_000
 
 CURRENCY = re.compile(r"[\s,$€£₹¥]")
+# "Rs" needs a dot or space after it, so that codes such as "RS123" stay text
+CURRENCY_WORD = re.compile(
+    r"^([-+]?)\s*(?:rs(?:\.\s*|\s+)|(?:inr|usd|eur|gbp)\s*)|\s*(?:inr|usd|eur|gbp|/-)$", re.IGNORECASE
+)
+NUMERIC_DATE = re.compile(r"^\s*(\d{1,2})[-/.](\d{1,2})[-/.]\d{2,4}\b")
 DATE_LIKE = re.compile(r"\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|\d{1,2}:\d{2}|[A-Za-z]{3,9}\s+\d{1,2},?\s+\d{2,4}")
 
 
@@ -71,6 +77,7 @@ class ColumnInfo:
     examples: list[str] = field(default_factory=list)
     high_cardinality: bool = False
     needs_numeric_parse: bool = False
+    dayfirst: bool | None = None  # datetime text only: True = dd/mm, False = mm/dd
 
 
 @dataclass
@@ -179,21 +186,34 @@ def _clean_column_names(columns: Iterable[Any]) -> list[str]:
     return out
 
 
-def normalize_frame(df: pd.DataFrame) -> pd.DataFrame:
-    """Row-wise clean-up: tidy names, trim strings, unify missing-value tokens."""
+def _tidy_cell(value: Any) -> Any:
+    """Trim text and turn nested JSON values, which cannot be compared, into text."""
+    if isinstance(value, (list, dict, set, np.ndarray)):
+        return str(value)
+    return value.strip() if isinstance(value, str) else value
+
+
+def normalize_frame(df: pd.DataFrame, drop_empty_rows: bool = True) -> pd.DataFrame:
+    """Row-wise clean-up: tidy names, trim strings, unify missing-value tokens.
+
+    Prediction code passes ``drop_empty_rows=False`` so that every input row
+    gets an output row and the index is left alone.
+    """
     df = df.copy()
     df.columns = _clean_column_names(df.columns)
     for col in df.columns:
         s = df[col]
-        if s.dtype == object or pd.api.types.is_string_dtype(s):
+        if (s.dtype == object or pd.api.types.is_string_dtype(s)
+                or isinstance(s.dtype, pd.CategoricalDtype)):
             s = s.astype(object)
             mask = s.notna()
-            stripped = s[mask].map(lambda v: v.strip() if isinstance(v, str) else v)
+            stripped = s[mask].map(_tidy_cell)
             missing = stripped.map(lambda v: isinstance(v, str) and v.lower() in MISSING_TOKENS)
             stripped[missing] = np.nan
             s.loc[mask] = stripped
             df[col] = s
-    # drop rows and columns that are completely empty
+    if not drop_empty_rows:
+        return df
     df = df.dropna(how="all")
     return df.reset_index(drop=True)
 
@@ -245,9 +265,12 @@ def load_table(path: str | Path, sheet: str | int | None = None) -> pd.DataFrame
 # Column type inference
 # --------------------------------------------------------------------------
 def parse_numeric(series: pd.Series) -> pd.Series:
-    """Parse numbers written as text: '1,200', '$5', '12%', '(3.5)', ' 7 '."""
+    """Parse numbers written as text: '1,200', '$5', '12%', '(3.5)', 'Rs. 7/-'.
+
+    Infinite values become missing: no quantile, imputer or model accepts them.
+    """
     if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
-        return series.astype(float)
+        return series.astype(float).replace([np.inf, -np.inf], np.nan)
 
     def one(v: Any) -> float:
         if v is None or (isinstance(v, float) and np.isnan(v)):
@@ -256,22 +279,53 @@ def parse_numeric(series: pd.Series) -> pd.Series:
             return float(v)
         t = str(v).strip()
         neg = t.startswith("(") and t.endswith(")")
-        t = CURRENCY.sub("", t.strip("()")).rstrip("%")
+        t = CURRENCY_WORD.sub(r"\1", t.strip("()"))
+        t = CURRENCY.sub("", t).rstrip("%")
         try:
             x = float(t)
         except ValueError:
             return np.nan
         return -x if neg else x
 
-    return series.map(one).astype(float)
+    return series.map(one).astype(float).replace([np.inf, -np.inf], np.nan)
 
 
-def parse_datetime(series: pd.Series) -> pd.Series:
+def _date_order_evidence(series: pd.Series) -> tuple[int, int, int]:
+    """Count numeric dates that must be dd/mm, must be mm/dd, or could be either."""
+    parts = series.dropna().astype(str).str.extract(NUMERIC_DATE).dropna().astype(int)
+    first, second = parts[0], parts[1]
+    day_first = int(((first > 12) & (second <= 12)).sum())
+    month_first = int(((second > 12) & (first <= 12)).sum())
+    either = int(((first <= 12) & (second <= 12) & (first != second)).sum())
+    return day_first, month_first, either
+
+
+def infer_dayfirst(series: pd.Series) -> bool:
+    """Decide one day/month order for a whole column of dates written as text."""
     if pd.api.types.is_datetime64_any_dtype(series):
-        return series
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        return pd.to_datetime(series, errors="coerce", format="mixed")
+        return False
+    day_first, month_first, _ = _date_order_evidence(series)
+    return day_first > month_first
+
+
+def parse_datetime(series: pd.Series, dayfirst: bool | None = None) -> pd.Series:
+    """Parse dates into timezone-free timestamps (values with an offset become UTC).
+
+    ``dayfirst`` fixes how 01/02/2020 is read. When omitted it is inferred from
+    the column, so one column never mixes the two conventions.
+    """
+    parsed = series
+    if not pd.api.types.is_datetime64_any_dtype(series):
+        if dayfirst is None:
+            dayfirst = infer_dayfirst(series)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            parsed = pd.to_datetime(
+                series, errors="coerce", format="mixed", dayfirst=dayfirst, utc=True
+            )
+    if parsed.dt.tz is not None:
+        parsed = parsed.dt.tz_convert("UTC").dt.tz_localize(None)
+    return parsed
 
 
 def _bool_values(non_null: pd.Series) -> bool:
@@ -306,7 +360,7 @@ def infer_column(series: pd.Series) -> ColumnInfo:
 
     numeric = None
     if pd.api.types.is_numeric_dtype(series):
-        numeric = series.astype(float)
+        numeric = parse_numeric(series)
     else:
         parsed = parse_numeric(non_null)
         if parsed.notna().mean() >= NUMERIC_PARSE_MIN:
@@ -317,9 +371,7 @@ def infer_column(series: pd.Series) -> ColumnInfo:
         vals = numeric.dropna()
         integer_like = bool(np.all(np.isclose(vals, np.round(vals))))
         if integer_like and len(vals) >= 20 and unique_ratio >= ID_UNIQUE_MIN:
-            diffs = np.diff(np.sort(vals.unique()))
-            sequential = len(diffs) > 0 and np.mean(diffs == 1) >= 0.9
-            if name_is_id or sequential:
+            if name_is_id or is_sequential_integers(vals):
                 info.kind, info.action, info.reason = "id", "drop", "identifier (unique per row)"
                 return info
         info.kind = "numeric"
@@ -329,6 +381,7 @@ def infer_column(series: pd.Series) -> ColumnInfo:
     if as_text.str.contains(DATE_LIKE).mean() >= DATE_PARSE_MIN:
         if parse_datetime(non_null).notna().mean() >= DATE_PARSE_MIN:
             info.kind = "datetime"
+            info.dayfirst = infer_dayfirst(non_null)
             return info
 
     avg_len = as_text.str.len().mean()
@@ -345,6 +398,19 @@ def infer_column(series: pd.Series) -> ColumnInfo:
     info.kind = "categorical"
     info.high_cardinality = n_unique > HIGH_CARDINALITY
     return info
+
+
+def infer_columns(df: pd.DataFrame) -> dict[str, ColumnInfo]:
+    """Infer every column's kind from distinct rows.
+
+    Exact duplicates are removed before modelling, and counting them would make
+    an identifier look non-unique and slip through as a feature.
+    """
+    distinct = df.drop_duplicates()
+    infos = {c: infer_column(distinct[c]) for c in df.columns}
+    for name, info in infos.items():
+        info.missing_frac = float(df[name].isna().mean()) if len(df) else 1.0
+    return infos
 
 
 # --------------------------------------------------------------------------
@@ -385,7 +451,7 @@ def _feature_for_check(s: pd.Series, info: ColumnInfo) -> pd.Series:
     if info.kind == "boolean":
         return s.map(lambda v: np.nan if pd.isna(v) else BOOL_TOKENS[str(v).strip().lower()])
     if info.kind == "datetime":
-        return parse_datetime(s).map(lambda d: np.nan if pd.isna(d) else float(d.value))
+        return parse_datetime(s, info.dayfirst).map(lambda d: np.nan if pd.isna(d) else float(d.value))
     return s.astype(object)
 
 
@@ -459,7 +525,7 @@ def inspect_dataset(
     if unknown:
         raise KeyError(f"Unknown column(s): {sorted(unknown)}")
 
-    infos = {c: infer_column(df[c]) for c in df.columns}
+    infos = infer_columns(df)
     warn: list[str] = []
 
     candidate_columns = [
@@ -485,6 +551,12 @@ def inspect_dataset(
     if task == "regression" and y.notna().mean() < 0.9:
         raise ValueError(f"Target {target!r} is mostly non-numeric; it cannot be a regression target.")
     missing_target = int(y.isna().sum())
+    unreadable = missing_target - int(df[target].isna().sum())
+    if unreadable > 0:
+        warn.append(
+            f"{unreadable} target value(s) in {target!r} could not be read as numbers; "
+            "those rows will be dropped before modelling."
+        )
     tinfo.action, tinfo.reason = "target", "prediction target"
 
     # target summary and class warnings
@@ -558,6 +630,19 @@ def inspect_dataset(
     for info in infos.values():
         if info.action == "use" and info.missing_frac > 0.3:
             warn.append(f"Column {info.name!r} is {info.missing_frac:.0%} missing; missing-value indicators will be added.")
+
+        if info.action == "use" and info.kind == "datetime" and info.dayfirst is not None:
+            day_first, month_first, either = _date_order_evidence(df[info.name])
+            if either and not day_first and not month_first:
+                warn.append(
+                    f"Dates in {info.name!r} could be day/month or month/day; they are read as "
+                    f"month/day. Set report.column({info.name!r}).dayfirst = True if that is wrong."
+                )
+            elif day_first and month_first:
+                warn.append(
+                    f"Column {info.name!r} mixes day/month and month/day dates; ambiguous ones "
+                    f"are read as {'day/month' if info.dayfirst else 'month/day'}."
+                )
 
     # duplicates
     duplicate_rows = int(df.duplicated().sum())

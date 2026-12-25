@@ -5,12 +5,18 @@ Stage II extension of TabAgent. The frozen Stage I experiment modules in
 
 Typical use::
 
-    from src.autopilot import load_table, inspect_dataset, prepare_xy, build_preprocessor
+    from src.autopilot import (
+        build_pipeline, evaluate_pipeline, inspect_dataset, load_pipeline, load_table,
+        save_pipeline, split_xy,
+    )
 
     df = load_table("my_data.csv")
     report = inspect_dataset(df, target="churn")
-    X, y, target_info = prepare_xy(df, report)
-    preprocessor = build_preprocessor(report)
+    X, y, target_info = split_xy(df, report)
+    pipeline = build_pipeline(report, model=some_sklearn_model)
+    scores = evaluate_pipeline(pipeline, X, y, report.task)
+    save_pipeline("model.joblib", pipeline.fit(X, y), report, target_info, X, y)
+    predictions = load_pipeline("model.joblib").predict(new_raw_rows)
 """
 
 from src.autopilot.inspect import (
@@ -19,7 +25,15 @@ from src.autopilot.inspect import (
     inspect_dataset,
     load_table,
 )
-from src.autopilot.clean import build_preprocessor, prepare_xy
+from src.autopilot.clean import TableCleaner, build_preprocessor, prepare_xy, split_xy
+from src.autopilot.features import FeatureConfig
+from src.autopilot.pipeline import (
+    PipelineBundle,
+    build_pipeline,
+    evaluate_pipeline,
+    load_pipeline,
+    save_pipeline,
+)
 from src.autopilot.quality import QualityReport, build_quality_report
 from src.autopilot.target import (
     TargetCandidate,
@@ -33,16 +47,24 @@ from src.autopilot.target import (
 __all__ = [
     "ColumnInfo",
     "DatasetReport",
+    "FeatureConfig",
+    "PipelineBundle",
     "QualityReport",
+    "TableCleaner",
     "TargetCandidate",
     "TargetResult",
     "TaskType",
     "TaskTypeResult",
+    "build_pipeline",
     "build_preprocessor",
     "build_quality_report",
     "detect_target",
     "detect_task_type",
+    "evaluate_pipeline",
     "inspect_dataset",
+    "load_pipeline",
     "load_table",
     "prepare_xy",
+    "save_pipeline",
+    "split_xy",
 ]

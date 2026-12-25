@@ -97,6 +97,41 @@ quality = build_quality_report(df, target_col="churn", task_type="binary")
 For inputs above 200,000 rows, outlier statistics use a fixed-seed 200,000-row
 sample; the quality report marks that sampling was used.
 
+### Feature engineering and pipeline export
+
+`build_pipeline` returns one scikit-learn `Pipeline` (clean, engineer, encode,
+scale, model) that takes raw table rows. Every learnt step is refitted on the
+training part of each cross-validation fold.
+
+```python
+from sklearn.linear_model import LogisticRegression
+from src.autopilot import (
+    FeatureConfig, build_pipeline, evaluate_pipeline, inspect_dataset,
+    load_pipeline, load_table, save_pipeline, split_xy,
+)
+
+df = load_table("my_data.csv")
+report = inspect_dataset(df, target="churn")
+X, y, target_info = split_xy(df, report)
+config = FeatureConfig.for_family("linear")   # or "tree" (no scaling)
+pipeline = build_pipeline(report, LogisticRegression(max_iter=2000), config)
+scores = evaluate_pipeline(pipeline, X, y, report.task)
+save_pipeline("churn.joblib", pipeline.fit(X, y), report, target_info, X, y, config, scores)
+
+load_pipeline("churn.joblib").predict(new_rows)   # raw rows in, original labels out
+```
+
+Or from the command line, which compares basic with engineered features and
+exports the better one to `results/demo/pipelines/`:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\export_pipeline.py my_data.csv --target churn
+```
+
+The `.json` beside each `.joblib` lists columns, settings, scores, library
+versions and a hash of the training data. Loading needs this repository on the
+Python path. Joblib files can run code when opened, so only load trusted ones.
+
 ## Baselines
 
 Smoke test (first two configured datasets, seed 0, AutoGluon limit 60 seconds):

@@ -2,10 +2,11 @@
 
 Two kinds of cleaning happen here, and the split between them is deliberate:
 
-1. ``prepare_xy`` does *row-wise* fixes that use no statistics from the data:
-   parse "$1,200" as 1200, map yes/no to 1/0, parse dates, drop rows without a
-   target, drop exact duplicates and drop columns the report marked as unusable.
-   These are safe to do once, before any train/test split.
+1. ``split_xy`` picks the usable rows and columns (no missing targets, exact
+   duplicates or rare classes) and encodes the target. ``TableCleaner`` then
+   does *row-wise* fixes: parse "$1,200" as 1200, map yes/no to 1/0, parse
+   dates. ``prepare_xy`` is the two together. The exported pipeline contains
+   its own ``TableCleaner``, so it accepts raw rows directly.
 
 2. ``build_preprocessor`` returns an *unfitted* scikit-learn ColumnTransformer
    for everything that learns from data: medians for imputation, category
@@ -22,12 +23,20 @@ import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
-from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.impute import SimpleImputer
 from sklearn.model_selection import KFold, StratifiedKFold
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, StandardScaler, TargetEncoder
+from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, TargetEncoder
 
+from src.autopilot.features import (
+    ColumnScaler,
+    DateFeatures,
+    FeatureConfig,
+    FrequencyEncoder,
+    NumericInteractions,
+    SafeTfidfVectorizer,
+    TextStatistics,
+)
 from src.autopilot.inspect import (
     BOOL_TOKENS,
     RARE_CLASS_ROWS,
@@ -44,22 +53,81 @@ MISSING_CATEGORY = "__missing__"
 # --------------------------------------------------------------------------
 # Step 1: deterministic, row-wise preparation
 # --------------------------------------------------------------------------
-def _merge_case_variants(s: pd.Series) -> pd.Series:
-    """Treat 'Basic', 'basic' and 'BASIC ' as one category (most common spelling wins)."""
-    text = s.map(lambda v: np.nan if pd.isna(v) else str(v).strip())
-    folded = text.str.casefold()
-    canonical = text.groupby(folded).agg(lambda g: g.value_counts().index[0])
-    return folded.map(canonical).astype(object)
+def _category_text(s: pd.Series) -> tuple[pd.Series, pd.Series]:
+    """Return trimmed category labels and their case-insensitive keys."""
+    text = s.map(lambda v: np.nan if pd.isna(v) else str(v).strip()).astype(object)
+    return text, text.map(lambda v: np.nan if pd.isna(v) else v.casefold()).astype(object)
 
 
-# --------------------------------------------------------------------------
-# --------------------------------------------------------------------------
-def prepare_xy(
+class TableCleaner(BaseEstimator, TransformerMixin):
+    """Turn raw table rows into typed feature columns, one output row per input row.
+
+    ``columns`` lists ``(name, kind, dayfirst)`` for each feature, normally from
+    ``TableCleaner.from_report(report)``. The only thing learnt in ``fit`` is
+    the usual spelling of each category, so 'Basic', 'basic' and 'BASIC ' become
+    one level. Unreadable values become missing, and extra columns are ignored.
+    """
+
+    def __init__(self, columns: list[tuple[str, str, bool | None]]):
+        self.columns = columns
+
+    @classmethod
+    def from_report(cls, report: DatasetReport) -> TableCleaner:
+        infos = [report.column(name) for name in report.features()]
+        return cls([(info.name, info.kind, info.dayfirst) for info in infos])
+
+    def _raw(self, X: pd.DataFrame) -> pd.DataFrame:
+        if not isinstance(X, pd.DataFrame):
+            raise TypeError("TableCleaner needs a pandas DataFrame with named columns.")
+        frame = normalize_frame(X, drop_empty_rows=False)
+        missing = [name for name, _, _ in self.columns if name not in frame.columns]
+        if missing:
+            raise ValueError(f"Input is missing required column(s): {missing}")
+        return frame
+
+    def fit(self, X, y=None):
+        frame = self._raw(X)
+        self.spellings_: dict[str, dict[str, str]] = {}
+        for name, kind, _ in self.columns:
+            if kind == "categorical":
+                text, key = _category_text(frame[name])
+                self.spellings_[name] = {
+                    k: group.value_counts().index[0] for k, group in text.groupby(key)
+                }
+        return self
+
+    def transform(self, X):
+        frame = self._raw(X)
+        out: dict[str, pd.Series] = {}
+        for name, kind, dayfirst in self.columns:
+            s = frame[name]
+            if kind == "numeric":
+                out[name] = parse_numeric(s)
+            elif kind == "boolean":
+                out[name] = s.map(
+                    lambda v: np.nan if pd.isna(v) else BOOL_TOKENS.get(str(v).strip().lower(), np.nan)
+                ).astype(float)
+            elif kind == "datetime":
+                out[name] = parse_datetime(s, dayfirst)
+            elif kind == "text":
+                out[name] = s.map(lambda v: "" if pd.isna(v) else str(v)).astype(object)
+            else:  # categorical (including user-kept IDs)
+                text, key = _category_text(s)
+                out[name] = key.map(self.spellings_[name]).astype(object).where(
+                    key.isin(self.spellings_[name].keys()), text
+                )
+        return pd.DataFrame(out, index=frame.index)
+
+    def get_feature_names_out(self, input_features=None):
+        return np.array([name for name, _, _ in self.columns], dtype=object)
+
+
+def split_xy(
     df: pd.DataFrame,
     report: DatasetReport,
     drop_duplicates: bool = True,
 ) -> tuple[pd.DataFrame, np.ndarray, dict[str, Any]]:
-    """Return features X, encoded target y and a description of the target.
+    """Return *raw* feature rows, encoded target y and a description of the target.
 
     For classification ``y`` holds integers 0..k-1 and ``target_info['classes']``
     maps them back to the original labels. For regression ``y`` is float.
@@ -88,21 +156,7 @@ def prepare_xy(
             notes.append(f"dropped {int((~mask).sum())} rows from {len(rare)} rare class(es)")
             df, y_raw = df[mask], y_raw[mask]
 
-    X = pd.DataFrame(index=df.index)
-    for name in report.features():
-        info = report.column(name)
-        s = df[name]
-        if info.kind == "numeric":
-            X[name] = parse_numeric(s)
-        elif info.kind == "boolean":
-            X[name] = s.map(lambda v: np.nan if pd.isna(v) else float(BOOL_TOKENS[str(v).strip().lower()]))
-        elif info.kind == "datetime":
-            X[name] = parse_datetime(s)
-        elif info.kind == "text":
-            X[name] = s.map(lambda v: "" if pd.isna(v) else str(v))
-        else:  # categorical (including user-kept IDs)
-            X[name] = _merge_case_variants(s)
-    X = X.reset_index(drop=True)
+    X = df[report.features()].reset_index(drop=True)
 
     if report.task == "regression":
         y = y_raw.to_numpy(dtype=float)
@@ -118,31 +172,19 @@ def prepare_xy(
     return X, y, info_out
 
 
+def prepare_xy(
+    df: pd.DataFrame,
+    report: DatasetReport,
+    drop_duplicates: bool = True,
+) -> tuple[pd.DataFrame, np.ndarray, dict[str, Any]]:
+    """Like ``split_xy``, but with the features already cleaned and typed."""
+    X, y, info = split_xy(df, report, drop_duplicates)
+    return TableCleaner.from_report(report).fit_transform(X), y, info
+
+
 # --------------------------------------------------------------------------
 # Step 2: learnable preprocessing (fitted inside CV folds)
 # --------------------------------------------------------------------------
-class DateFeatures(BaseEstimator, TransformerMixin):
-    """Expand datetime columns into year, month, day, weekday and hour."""
-
-    PARTS = ("year", "month", "day", "dayofweek", "hour")
-
-    def fit(self, X, y=None):
-        self.columns_ = list(X.columns) if hasattr(X, "columns") else [f"date{i}" for i in range(X.shape[1])]
-        return self
-
-    def transform(self, X):
-        frame = pd.DataFrame(X, columns=self.columns_) if not hasattr(X, "columns") else X
-        out = []
-        for col in self.columns_:
-            d = parse_datetime(frame[col])
-            for part in self.PARTS:
-                out.append(getattr(d.dt, part).astype(float).to_numpy())
-        return np.column_stack(out) if out else np.empty((len(frame), 0))
-
-    def get_feature_names_out(self, input_features=None):
-        return np.array([f"{c}_{p}" for c in self.columns_ for p in self.PARTS], dtype=object)
-
-
 def _to_object(X):
     """Make categorical input a uniform object array with np.nan for missing."""
     frame = pd.DataFrame(X)
@@ -151,15 +193,23 @@ def _to_object(X):
 
 def build_preprocessor(
     report: DatasetReport,
-    scale: bool = False,
+    scale: bool | str = False,
     text_max_features: int = 50,
+    config: FeatureConfig | None = None,
 ) -> ColumnTransformer:
     """Unfitted ColumnTransformer covering every feature kind in the report.
 
-    ``scale=True`` adds standardisation, which linear models and neural nets
-    need and tree models ignore.
+    ``scale`` adds scaling, which linear models and neural nets need and tree
+    models ignore: ``True`` standardises, and ``"auto"``, ``"standard"``,
+    ``"robust"`` or ``"minmax"`` select a ``ColumnScaler`` method. Without a
+    ``config`` only cleaning and encoding are done; pass a ``FeatureConfig`` to
+    add engineered date, text, frequency and interaction features (its own
+    ``scale`` and ``text_max_features`` then apply).
     """
-    scaler = [("scale", StandardScaler())] if scale else []
+    if config is None:
+        config = FeatureConfig.basic(scale, text_max_features)
+    method = "standard" if config.scale is True else config.scale
+    scaler = [("scale", ColumnScaler(method))] if method else []
     target_type = "continuous" if report.task == "regression" else report.task
     parts: list[tuple[str, Any, Any]] = []
 
@@ -168,6 +218,11 @@ def build_preprocessor(
         parts.append(("numeric", Pipeline(
             [("impute", SimpleImputer(strategy="median", add_indicator=True))] + scaler
         ), numeric))
+    if len(numeric) >= 2 and config.interactions:
+        parts.append(("interactions", Pipeline([
+            ("impute", SimpleImputer(strategy="median", keep_empty_features=True)),
+            ("combine", NumericInteractions(report.task, max_new=config.max_interactions)),
+        ] + scaler), numeric))
 
     boolean = report.features("boolean")
     if boolean:
@@ -175,37 +230,48 @@ def build_preprocessor(
 
     dates = report.features("datetime")
     if dates:
-        parts.append(("datetime", Pipeline(
-            [("expand", DateFeatures()), ("impute", SimpleImputer(strategy="median", add_indicator=True,
-                                                                  keep_empty_features=True))] + scaler
-        ), dates))
+        parts.append(("datetime", Pipeline([
+            ("expand", DateFeatures(extras=config.date_extras)),
+            ("impute", SimpleImputer(strategy="median", add_indicator=True, keep_empty_features=True)),
+        ] + scaler), dates))
 
     categorical = report.features("categorical")
     low = [c for c in categorical if not report.column(c).high_cardinality]
     high = [c for c in categorical if report.column(c).high_cardinality]
-    # TargetEncoder cross-fits internally so a row never sees its own target
-    encoder_cv = (KFold(5, shuffle=True, random_state=0) if report.task == "regression"
-                  else StratifiedKFold(5, shuffle=True, random_state=0))
-    to_object = FunctionTransformer(_to_object, feature_names_out="one-to-one")
-    if low:
-        parts.append(("categorical", Pipeline([
-            ("as_object", to_object),
+
+    def category_steps() -> list[tuple[str, Any]]:
+        return [
+            ("as_object", FunctionTransformer(_to_object, feature_names_out="one-to-one")),
             ("impute", SimpleImputer(strategy="constant", fill_value=MISSING_CATEGORY)),
+        ]
+
+    if low:
+        parts.append(("categorical", Pipeline(category_steps() + [
             ("onehot", OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=5,
                                      sparse_output=False)),
         ]), low))
     if high:
-        parts.append(("high_card", Pipeline([
-            ("as_object", FunctionTransformer(_to_object, feature_names_out="one-to-one")),
-            ("impute", SimpleImputer(strategy="constant", fill_value=MISSING_CATEGORY)),
+        # TargetEncoder cross-fits internally so a row never sees its own target
+        encoder_cv = (KFold(5, shuffle=True, random_state=0) if report.task == "regression"
+                      else StratifiedKFold(5, shuffle=True, random_state=0))
+        parts.append(("high_card", Pipeline(category_steps() + [
             ("target_encode", TargetEncoder(target_type=target_type, cv=encoder_cv)),
         ] + scaler), high))
+        if config.frequency_encoding:
+            parts.append(("frequency", Pipeline(
+                category_steps() + [("share", FrequencyEncoder())] + scaler
+            ), high))
 
-    for col in report.features("text"):
-        parts.append((f"text_{col}", TfidfVectorizer(
-            max_features=text_max_features, min_df=1, ngram_range=(1, 2),
+    text = report.features("text")
+    for col in text:
+        parts.append((f"text_{col}", SafeTfidfVectorizer(
+            max_features=config.text_max_features, min_df=1, ngram_range=(1, 2),
             sublinear_tf=True, strip_accents="unicode",
         ), col))
+    if text and config.text_statistics:
+        parts.append(("text_statistics", Pipeline(
+            [("measure", TextStatistics())] + scaler
+        ), text))
 
     if not parts:
         raise ValueError("The report has no usable feature columns.")

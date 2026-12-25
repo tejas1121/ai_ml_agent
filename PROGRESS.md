@@ -39,6 +39,19 @@ Try it:
     .\.venv\Scripts\python.exe scripts\inspect_dataset.py path\to\file.csv --check
     .\.venv\Scripts\python.exe scripts\inspect_dataset.py path\to\file.xlsx --target Churn --check
 
+### Step 2: data engineering, Phase 3 (25 Dec 2026)
+- `src/autopilot/features.py`: transformers that learn only in `fit`
+  - dates: parts, sine/cosine, weekend, days since first training date, days between date columns
+  - text: TF-IDF plus length, word count, digit/capital share, `!`/`?` count
+  - categories: frequency encoding next to the existing one-hot and target encoding
+  - scaling: `ColumnScaler("auto")` picks standard, Yeo-Johnson or robust per column
+  - interactions: at most 8 products/ratios/sums/differences that beat both parent columns
+- `src/autopilot/clean.py`: `TableCleaner` (raw rows to typed columns) and `split_xy`;
+  `prepare_xy` is now the two combined and returns the same output as before
+- `src/autopilot/pipeline.py`: `build_pipeline`, `evaluate_pipeline`, `save_pipeline`, `load_pipeline`
+- `scripts/export_pipeline.py` (command line) and `scripts/verify_data_engineering.py` (10 tables)
+- 37 new tests; bug log and results in `VERIFICATION.md`
+
 ## Remaining
 
 2. Model zoo for every task (binary / multiclass / regression) with the right
