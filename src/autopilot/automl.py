@@ -50,6 +50,7 @@ from src.autopilot.models import (
     predict_scores,
 )
 from src.autopilot import meta as autopilot_meta
+from src.autopilot import planner as autopilot_planner
 from src.autopilot.pipeline import save_pipeline
 from src.autopilot.target import TargetResult, detect_target, detect_task_type
 from src.autopilot.tuning import (
@@ -93,6 +94,7 @@ class SearchResult:
     retrieved_datasets: list[dict[str, Any]]
     warm_start_suggestions: list[dict[str, Any]]
     warm_start_context: dict[str, Any]
+    planner_details: dict[str, Any]
 
 
 @dataclass
@@ -194,6 +196,10 @@ def search_models(
     warm_start_near_duplicate_distance: float = (
         autopilot_meta.DEFAULT_NEAR_DUPLICATE_DISTANCE
     ),
+    planner: bool = False,
+    planner_iterations: int = autopilot_planner.DEFAULT_ITERATIONS,
+    planner_time_budget: float | None = autopilot_planner.DEFAULT_TIME_BUDGET,
+    planner_improvement_margin: float = autopilot_planner.DEFAULT_IMPROVEMENT_MARGIN,
 ) -> SearchResult:
     """Choose a model using training rows only."""
     report = inspect_dataset(train, target=target, task=task,
@@ -211,6 +217,19 @@ def search_models(
     ):
         raise ValueError(
             "warm_start_near_duplicate_distance must be a finite non-negative number."
+        )
+    if planner_iterations < 0:
+        raise ValueError("planner_iterations must be non-negative.")
+    if planner_time_budget is not None and (
+        not math.isfinite(planner_time_budget) or planner_time_budget < 0
+    ):
+        raise ValueError("planner_time_budget must be a finite non-negative number or None.")
+    if (
+        not math.isfinite(planner_improvement_margin)
+        or planner_improvement_margin < 0
+    ):
+        raise ValueError(
+            "planner_improvement_margin must be a finite non-negative number."
         )
     warm_start_context = (
         autopilot_meta.retrieve_warm_start_context(
@@ -391,6 +410,75 @@ def search_models(
             f"Warm-start candidates: {candidates_text}.\n"
             f"Warm-start suggestions: {used_text}."
         )
+    planner_details = autopilot_planner.disabled_planner_details(warm_start)
+    if planner:
+        starting_cv = chosen_cv
+        outcome = autopilot_planner.run_planner(
+            data,
+            chosen,
+            chosen_cv,
+            final,
+            board.to_text(),
+            suggestions if warm_start else [],
+            warm_start_enabled=warm_start,
+            iterations=planner_iterations,
+            time_budget=planner_time_budget,
+            improvement_margin=planner_improvement_margin,
+            allow_ensemble=ensemble,
+            seed=seed,
+            progress=progress,
+        )
+        chosen = outcome.models
+        chosen_cv = outcome.cv
+        planner_details = outcome.details
+        if outcome.details["improved"]:
+            for row in board.rows:
+                row.selected = False
+            planner_row = LeaderboardRow(
+                f"planner_iteration_{outcome.accepted_iteration}",
+                "planner",
+                cv_mean=chosen_cv.mean,
+                cv_std=chosen_cv.std,
+                default_cv_mean=starting_cv.mean,
+                cv_secondary=float(np.mean(chosen_cv.secondary)),
+                fit_seconds=chosen_cv.fit_seconds,
+                selected=True,
+            )
+            board.rows.append(planner_row)
+        attempt_lines = []
+        for attempt in planner_details["attempts"]:
+            action_text = json.dumps(
+                attempt["action"], ensure_ascii=False, sort_keys=True
+            ) if attempt["action"] is not None else "-"
+            score_text = (
+                "-"
+                if attempt["cv_score"] is None
+                else f"{attempt['cv_score']:.4f}"
+            )
+            attempt_lines.append(
+                f"  iter {attempt['iteration']} attempt {attempt['attempt']}"
+                f"{' (repair)' if attempt['repair'] else ''}: "
+                f"{attempt['hypothesis'] or '-'} | {action_text} | "
+                f"{attempt['status']} | CV {score_text} | "
+                f"accepted={attempt['accepted']} | {attempt['seconds']:.2f}s | "
+                f"tokens={attempt['prompt_tokens']}/{attempt['completion_tokens']}"
+            )
+        reliability = planner_details["reliability"]
+        board.tuning_summary += (
+            f"\nPlanner status: {planner_details['status']}; improved on starting "
+            f"pipeline: {'yes' if planner_details['improved'] else 'no'} "
+            f"({planner_details['selection_metric']} {planner_details['starting_cv_score']:.4f}"
+            f" -> {planner_details['final_cv_score']:.4f})."
+            f"{' ' + planner_details['reason'] if planner_details['reason'] else ''}\n"
+            f"Planner reliability: invalid-action rate "
+            f"{reliability['invalid_action_rate']:.3f}, repair rate "
+            f"{reliability['repair_rate']:.3f}, no-op rate "
+            f"{reliability['no_op_rate']:.3f} "
+            f"({reliability['invalid_actions']}/{reliability['attempts']}, "
+            f"{reliability['repair_attempts']}/{reliability['attempts']}, "
+            f"{reliability['no_op_candidates']}/{reliability['attempts']}).\n"
+            + ("\n".join(attempt_lines) if attempt_lines else "  No planner attempts.")
+        )
     return SearchResult(
         report,
         X,
@@ -406,6 +494,7 @@ def search_models(
         retrieved_datasets,
         suggestions,
         warm_start_context,
+        planner_details,
     )
 
 
@@ -454,6 +543,18 @@ def run_automl(
     memory_run_id = autopilot_meta.save_autopilot_run(
         search.meta_features, search.memory_models
     )
+    planner_enabled = bool(search_options.get("planner", False))
+    recorded_search_options = {
+        key: value for key, value in search_options.items() if key != "zoo"
+    }
+    if not planner_enabled:
+        for key in (
+            "planner",
+            "planner_iterations",
+            "planner_time_budget",
+            "planner_improvement_margin",
+        ):
+            recorded_search_options.pop(key, None)
     details = {
         "target": table.target,
         "target_reason": table.detection.reason,
@@ -467,7 +568,7 @@ def run_automl(
         "columns_dropped": {c.name: c.reason for c in search.report.dropped()},
         "seed": seed,
         "test_size": test_size,
-        "search_options": {k: v for k, v in search_options.items() if k != "zoo"},
+        "search_options": recorded_search_options,
         "selection_metric": metric.name,
         "selected": row.model,
         "selected_parameters": {m.name: _changed_parameters(m) for m in search.chosen},
@@ -490,6 +591,8 @@ def run_automl(
         "warnings": table.detection.warnings + search.report.warnings,
         "seconds": round(time.perf_counter() - start, 1),
     }
+    if planner_enabled:
+        details["planner"] = search.planner_details
     return AutoMLResult(pipeline, search, details)
 
 

@@ -162,6 +162,20 @@ counts are log-transformed for similarity; datasets beyond
 memory is too small, the report includes candidate distances and explains why
 warm start was skipped.
 
+Add `--planner` to let the configured local LLM propose structured changes to
+the best tuned AutoPilot pipeline. Iteration 0 is that selected pipeline; each
+proposal is evaluated on the same training-only CV folds and is kept only when
+it improves the task's selection metric by the configured margin. The held-out
+test split is still scored once, after planning finishes. Actions can change a
+model or its parameters, adjust supported feature-engineering/encoding/scaling
+settings, or try an ensemble. If Ollama or its configured model is unavailable,
+the planner is skipped and the normal AutoPilot result is returned. Attempts,
+CV scores, outcomes, timings, token counts, and reliability rates are included
+in the leaderboard and `run.json`; warm-start suggestions are also included
+when `--warm-start` is enabled. Planning is off by default. Configure its budget
+with `--planner-iterations` (default 6), `--planner-time-budget` (default 900
+seconds; 0 means no limit), and `--planner-improvement-margin` (default 0.002).
+
 | task | selection metric | also reported |
 | --- | --- | --- |
 | binary | ROC-AUC | balanced accuracy |
