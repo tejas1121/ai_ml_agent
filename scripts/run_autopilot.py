@@ -46,6 +46,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="tuning trials per model; 0 skips tuning (default 30)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-ensemble", action="store_true", help="only consider single models")
+    parser.add_argument(
+        "--warm-start",
+        action="store_true",
+        help="use similar prior AutoPilot runs to order models and seed tuning",
+    )
     parser.add_argument("--drop", nargs="*", default=[], help="columns to exclude")
     parser.add_argument("--keep", nargs="*", default=[], help="columns to keep even if flagged")
     parser.add_argument("--out", type=Path, help="output folder")
@@ -59,6 +64,7 @@ def main(argv: list[str] | None = None) -> int:
         load_table(args.path), args.target, args.task, seed=args.seed,
         max_trials=args.max_trials, time_budget=args.time_budget or None,
         ensemble=not args.no_ensemble, drop_columns=args.drop, keep_columns=args.keep,
+        warm_start=args.warm_start,
         progress=lambda message: print(message, flush=True),
     )
     for warning in result.details["warnings"]:

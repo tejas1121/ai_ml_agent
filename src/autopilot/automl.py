@@ -49,9 +49,16 @@ from src.autopilot.models import (
     model_zoo,
     predict_scores,
 )
+from src.autopilot import meta as autopilot_meta
 from src.autopilot.pipeline import save_pipeline
 from src.autopilot.target import TargetResult, detect_target, detect_task_type
-from src.autopilot.tuning import TRIAL_LIMIT, TuningResult, tune_models, tuning_summary
+from src.autopilot.tuning import (
+    TRIAL_LIMIT,
+    TuningResult,
+    tune_models,
+    tuning_summary,
+    validate_warm_start_parameters,
+)
 
 MIN_ROWS = 30
 ENSEMBLE_SIZE = 3
@@ -81,6 +88,10 @@ class SearchResult:
     leaderboard: Leaderboard
     tuning: list[TuningResult]
     ensemble_note: str
+    meta_features: dict[str, Any]
+    memory_models: list[dict[str, Any]]
+    retrieved_datasets: list[dict[str, Any]]
+    warm_start_suggestions: list[dict[str, Any]]
 
 
 @dataclass
@@ -177,6 +188,7 @@ def search_models(
     keep_columns: Iterable[str] = (),
     zoo: list[ZooModel] | None = None,
     progress: Callable[[str], None] = lambda message: None,
+    warm_start: bool = False,
 ) -> SearchResult:
     """Choose a model using training rows only."""
     report = inspect_dataset(train, target=target, task=task,
@@ -185,9 +197,52 @@ def search_models(
     data = FoldData(report, X, y, folds, seed)
     metric, _ = TASK_METRICS[task]
     board = Leaderboard(task)
+    meta_features = autopilot_meta.compute_meta_features(X, y, task)
+    retrieved_datasets = (
+        autopilot_meta.retrieve_nearest_datasets(meta_features, task)
+        if warm_start else []
+    )
+    suggestions = (
+        autopilot_meta.suggest_warm_start(meta_features, task)
+        if warm_start else []
+    )
+    zoo_models = list(zoo if zoo is not None else model_zoo(task, seed, len(X)))
+    suggested_order = [
+        suggestion["model_family"] for suggestion in suggestions
+        if suggestion["model_family"] in {model.name for model in zoo_models}
+    ]
+    order = {family: position for position, family in enumerate(suggested_order)}
+    original_order = {model.name: position for position, model in enumerate(zoo_models)}
+    zoo_models.sort(
+        key=lambda model: (order.get(model.name, len(order)), original_order[model.name])
+    )
+
+    warm_start_parameters: dict[str, list[dict[str, Any]]] = {}
+    for suggestion in suggestions:
+        family = suggestion["model_family"]
+        model = next((candidate for candidate in zoo_models if candidate.name == family), None)
+        parameters = suggestion["parameters"]
+        suggestion["enqueued"] = False
+        suggestion["used"] = False
+        suggestion["skip_reason"] = ""
+        if model is None:
+            suggestion["skip_reason"] = "model family is not in this run's zoo"
+            continue
+        if not parameters:
+            suggestion["skip_reason"] = "no tuned parameters were stored"
+            continue
+        valid, reason = validate_warm_start_parameters(
+            family, model.estimator, parameters
+        )
+        if not valid:
+            suggestion["validation_error"] = reason
+            continue
+        warm_start_parameters[family] = [
+            {"suggestion_id": suggestion["suggestion_id"], "parameters": parameters}
+        ]
 
     defaults: dict[str, CVResult] = {}
-    for model in zoo if zoo is not None else model_zoo(task, seed, len(X)):
+    for model in zoo_models:
         try:
             defaults[model.name] = cross_validate_model(model, data)
             progress(f"{model.name}: CV {metric.name} {defaults[model.name].mean:.4f}")
@@ -203,12 +258,52 @@ def search_models(
 
     tuning: list[TuningResult] = []
     if max_trials > 0:
-        top = ranked(defaults.values())[:tune_top]
+        ranked_defaults = ranked(defaults.values())
+        suggested_defaults = [
+            defaults[family] for family in suggested_order if family in defaults
+        ]
+        top = (suggested_defaults[:tune_top] + [
+            result for result in ranked_defaults
+            if result.model.name not in {item.model.name for item in suggested_defaults}
+        ][:max(0, tune_top - len(suggested_defaults))])
         progress(f"Tuning {', '.join(r.model.name for r in top)}")
-        tuning = tune_models(top, data, max_trials, time_budget, seed)
+        tuning = tune_models(
+            top, data, max_trials, time_budget, seed,
+            warm_start_parameters={
+                result.model.name: warm_start_parameters[result.model.name]
+                for result in top if result.model.name in warm_start_parameters
+            },
+        )
     tuned = {t.model: t for t in tuning}
+    completed_warm_start_ids = {
+        trial["suggestion_id"]
+        for result in tuning for trial in result.warm_start_trials
+    }
+    tuned_models = {result.model for result in tuning}
+    for suggestion in suggestions:
+        suggestion["enqueued"] = (
+            suggestion["model_family"] in warm_start_parameters
+            and suggestion["model_family"] in tuned_models
+        )
+        suggestion["used"] = suggestion["suggestion_id"] in completed_warm_start_ids
+        if (
+            not suggestion["enqueued"]
+            and not suggestion["skip_reason"]
+            and "validation_error" not in suggestion
+        ):
+            suggestion["skip_reason"] = (
+                "model was not tuned (max_trials or tune_top may have excluded it)"
+            )
     final = {name: tuned[name].best if name in tuned else result
              for name, result in defaults.items()}
+    memory_models = [
+        {
+            "model_family": name,
+            "cv_score": result.mean,
+            "best_parameters": tuned[name].best_parameters if name in tuned else {},
+        }
+        for name, result in final.items()
+    ]
 
     for name, result in final.items():
         info = tuned.get(name)
@@ -236,7 +331,34 @@ def search_models(
         progress(note)
     next(r for r in board.rows if r.model == chosen_cv.model.name).selected = True
     board.tuning_summary = tuning_summary(tuning, max_trials, time_budget) + "\n" + note
-    return SearchResult(report, X, y, target_info, chosen, chosen_cv, board, tuning, note)
+    if warm_start:
+        retrieved_text = ", ".join(
+            f"{item['dataset_hash'][:12]} (distance {item['distance']:.4f})"
+            for item in retrieved_datasets
+        ) or "none"
+        used_text = ", ".join(
+            f"{item['model_family']} ({'used' if item['used'] else 'not used'})"
+            for item in suggestions
+        ) or "none"
+        board.tuning_summary += (
+            f"\nWarm-start retrieval: {retrieved_text}.\n"
+            f"Warm-start suggestions: {used_text}."
+        )
+    return SearchResult(
+        report,
+        X,
+        y,
+        target_info,
+        chosen,
+        chosen_cv,
+        board,
+        tuning,
+        note,
+        meta_features,
+        memory_models,
+        retrieved_datasets,
+        suggestions,
+    )
 
 
 def score_on_test(pipeline: Pipeline, test: pd.DataFrame,
@@ -281,6 +403,9 @@ def run_automl(
     row = next(r for r in board.rows if r.selected)
     row.test_score, row.test_secondary = test_score, test_secondary
     metric, secondary = TASK_METRICS[table.task]
+    memory_run_id = autopilot_meta.save_autopilot_run(
+        search.meta_features, search.memory_models
+    )
     details = {
         "target": table.target,
         "target_reason": table.detection.reason,
@@ -302,8 +427,16 @@ def run_automl(
         "test": {metric.name: test_score, secondary.name: test_secondary},
         "tuning": [{"model": t.model, "stopped_by": t.stopped_by, "trials": t.trials,
                     "failed_trials": t.failed_trials, "seconds": round(t.seconds, 2),
-                    "improved": t.improved, "best_parameters": t.best_parameters}
+                    "improved": t.improved, "best_parameters": t.best_parameters,
+                    "warm_start_count": t.warm_start_count,
+                    "warm_start_trials": t.warm_start_trials}
                    for t in search.tuning],
+        "autopilot_memory_run_id": memory_run_id,
+        "warm_start": {
+            "enabled": bool(search_options.get("warm_start", False)),
+            "retrieved_datasets": search.retrieved_datasets,
+            "suggestions": search.warm_start_suggestions,
+        },
         "reproducible_from_seed": all(t.stopped_by == TRIAL_LIMIT for t in search.tuning),
         "ensemble": search.ensemble_note,
         "warnings": table.detection.warnings + search.report.warnings,

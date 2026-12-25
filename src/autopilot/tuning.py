@@ -95,10 +95,29 @@ class TuningResult:
     stopped_by: str                   # TRIAL_LIMIT or TIME_BUDGET
     seconds: float
     best_parameters: dict[str, Any] = field(default_factory=dict)
+    warm_start_trials: list[dict[str, Any]] = field(default_factory=list)
+    warm_start_count: int = 0
+
+
+def validate_warm_start_parameters(
+    name: str, estimator: Any, parameters: dict[str, Any]
+) -> tuple[bool, str]:
+    """Check that saved settings fit today's Optuna search space and estimator."""
+    try:
+        normalized = suggest_parameters(
+            name, optuna.trial.FixedTrial(dict(parameters)), estimator
+        )
+        clone(estimator).set_params(**normalized)
+    except (AssertionError, KeyError, TypeError, ValueError) as error:
+        return False, f"{type(error).__name__}: {error}"
+    if normalized != parameters or set(normalized) != set(parameters):
+        return False, "saved parameters do not match the current search space"
+    return True, ""
 
 
 def tune_model(
-    default: CVResult, data: FoldData, max_trials: int, seconds: float | None, seed: int = 0
+    default: CVResult, data: FoldData, max_trials: int, seconds: float | None, seed: int = 0,
+    warm_start_parameters: list[dict[str, Any]] | None = None,
 ) -> TuningResult:
     """Search settings for one model, starting from its default CV result.
 
@@ -128,20 +147,42 @@ def tune_model(
         direction="maximize" if metric.higher_is_better else "minimize",
         sampler=optuna.samplers.TPESampler(seed=seed),
     )
-    study.optimize(objective, n_trials=max_trials, catch=(Exception,))
+    warm_starts = warm_start_parameters or []
+    for warm_start in warm_starts:
+        study.enqueue_trial(
+            warm_start["parameters"],
+            user_attrs={
+                "warm_start_id": warm_start["suggestion_id"],
+                "warm_start_parameters": warm_start["parameters"],
+            },
+        )
+    target_trials = max_trials + len(warm_starts)
+    study.optimize(objective, n_trials=target_trials, catch=(Exception,))
     states = [trial.state for trial in study.trials]
     failed = states.count(optuna.trial.TrialState.FAIL)
     finished = states.count(optuna.trial.TrialState.COMPLETE) + failed
+    completed_warm_starts = [
+        {
+            "suggestion_id": trial.user_attrs["warm_start_id"],
+            "parameters": trial.user_attrs["warm_start_parameters"],
+            "trial_parameters": trial.params,
+        }
+        for trial in study.trials
+        if trial.state == optuna.trial.TrialState.COMPLETE
+        and "warm_start_id" in trial.user_attrs
+    ]
     return TuningResult(
         default.model.name, state["best"], state["best"] is not default, finished, failed,
-        TRIAL_LIMIT if finished >= max_trials else TIME_BUDGET,
-        time.perf_counter() - start, state["parameters"],
+        TRIAL_LIMIT if finished >= target_trials else TIME_BUDGET,
+        time.perf_counter() - start, state["parameters"], completed_warm_starts,
+        len(warm_starts),
     )
 
 
 def tune_models(
     defaults: list[CVResult], data: FoldData, max_trials: int = 30,
     time_budget: float | None = 300, seed: int = 0,
+    warm_start_parameters: dict[str, list[dict[str, Any]]] | None = None,
 ) -> list[TuningResult]:
     """Tune several models; each gets an equal share of the time that is left."""
     start = time.perf_counter()
@@ -151,7 +192,16 @@ def tune_models(
         if time_budget is not None:
             left = max(0.0, time_budget - (time.perf_counter() - start))
             share = left / (len(defaults) - position)
-        results.append(tune_model(default, data, max_trials, share, seed))
+        results.append(
+            tune_model(
+                default,
+                data,
+                max_trials,
+                share,
+                seed,
+                (warm_start_parameters or {}).get(default.model.name),
+            )
+        )
     return results
 
 
@@ -161,7 +211,11 @@ def tuning_summary(results: list[TuningResult], max_trials: int,
     if not results:
         return "Tuning: skipped (max trials is 0). The run is reproducible from its seed."
     limit = "no time limit" if time_budget is None else f"time budget {time_budget:g} s"
-    lines = [f"Tuning: at most {max_trials} trials per model, {limit}"]
+    warm_start_count = max((result.warm_start_count for result in results), default=0)
+    trial_limit = f"at most {max_trials} trials per model"
+    if warm_start_count:
+        trial_limit += f", plus up to {warm_start_count} warm-start trials"
+    lines = [f"Tuning: {trial_limit}, {limit}"]
     for r in results:
         failed = f", {r.failed_trials} failed" if r.failed_trials else ""
         outcome = "improved on the default" if r.improved else "kept the default"

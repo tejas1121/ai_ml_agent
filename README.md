@@ -143,6 +143,14 @@ rows, and then uses the training part only: column checks, 5-fold CV of seven
 models, Optuna tuning of the best three, and an average of the top three if it
 is clearly better. The chosen model is scored once on the held-out rows.
 
+Add `--warm-start` to retrieve up to three similar prior AutoPilot training
+datasets, run their suggested model families first, and enqueue compatible
+saved tuning parameters before the normal Optuna trials. Every completed run
+is saved to the separate `results/demo/autopilot_memory.db`; the frozen Stage I
+memory database and results are not used or modified. Warm-start retrieval is
+off by default. Retrieved dataset hashes, distances, and suggestion usage are
+reported in the leaderboard and `run.json`.
+
 | task | selection metric | also reported |
 | --- | --- | --- |
 | binary | ROC-AUC | balanced accuracy |
