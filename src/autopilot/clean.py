@@ -17,6 +17,7 @@ Two kinds of cleaning happen here, and the split between them is deliberate:
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
@@ -40,12 +41,14 @@ from src.autopilot.features import (
 from src.autopilot.inspect import (
     BOOL_TOKENS,
     RARE_CLASS_ROWS,
+    ColumnInfo,
     DatasetReport,
     normalize_frame,
     parse_datetime,
     parse_numeric,
     target_as_model_input,
 )
+from src.autopilot.target import class_labels_as_strings
 
 MISSING_CATEGORY = "__missing__"
 
@@ -122,6 +125,80 @@ class TableCleaner(BaseEstimator, TransformerMixin):
         return np.array([name for name, _, _ in self.columns], dtype=object)
 
 
+@dataclass
+class RemovedRows:
+    """How many rows were left out of modelling, and why."""
+
+    empty: int = 0
+    missing_target: int = 0
+    unreadable_target: int = 0
+    duplicates: int = 0
+    small_classes: dict[str, int] = field(default_factory=dict)  # label -> rows
+
+    @property
+    def total(self) -> int:
+        return (self.empty + self.missing_target + self.unreadable_target + self.duplicates
+                + sum(self.small_classes.values()))
+
+    def to_text(self) -> str:
+        classes = ", ".join(f"{label!r} ({n} rows)" for label, n in self.small_classes.items())
+        return "\n".join([
+            f"Rows removed before the split: {self.total}",
+            f"  completely empty rows   : {self.empty}",
+            f"  missing target          : {self.missing_target}",
+            f"  unreadable target       : {self.unreadable_target}",
+            f"  exact duplicate rows    : {self.duplicates}",
+            f"  classes too small       : {classes or 'none'}",
+        ])
+
+
+def drop_unusable_rows(
+    df: pd.DataFrame,
+    target: str,
+    labels: pd.Series,
+    task: str,
+    drop_duplicates: bool = True,
+    min_class_rows: int = RARE_CLASS_ROWS,
+) -> tuple[pd.DataFrame, pd.Series, RemovedRows]:
+    """Drop rows without a usable target, exact duplicates and very small classes.
+
+    ``labels`` is the parsed target from ``target_as_model_input``. Everything
+    that is dropped is counted in the returned ``RemovedRows``.
+    """
+    removed = RemovedRows(empty=int(df.attrs.get("empty_rows_dropped", 0)))
+    keep = labels.notna()
+    removed.missing_target = int(df[target].isna().sum())
+    removed.unreadable_target = int((~keep).sum()) - removed.missing_target
+    df, labels = df[keep], labels[keep]
+    if drop_duplicates:
+        # compare parsed targets, so "Yes" and "yes " do not hide a duplicate
+        duplicate = df.assign(**{target: labels}).duplicated()
+        removed.duplicates = int(duplicate.sum())
+        df, labels = df[~duplicate], labels[~duplicate]
+    if task != "regression":
+        counts = class_labels_as_strings(labels).value_counts()
+        removed.small_classes = {
+            str(label): int(n) for label, n in counts.items() if n < min_class_rows
+        }
+        if removed.small_classes:
+            large = ~class_labels_as_strings(labels).isin(removed.small_classes)
+            df, labels = df[large], labels[large]
+    return df, labels, removed
+
+
+def class_values(labels: pd.Series, info: ColumnInfo) -> pd.Series:
+    """Return class labels in the form used for ``target_info['classes']``."""
+    return labels if info.kind == "numeric" else labels.astype(str)
+
+
+def encode_target(labels: pd.Series, classes: list[Any]) -> np.ndarray:
+    """Encode class labels as their position in ``classes``."""
+    codes = labels.map({label: i for i, label in enumerate(classes)})
+    if codes.isna().any():
+        raise ValueError(f"Unknown class label(s): {sorted(map(str, labels[codes.isna()].unique()))}")
+    return codes.to_numpy(dtype=int)
+
+
 def split_xy(
     df: pd.DataFrame,
     report: DatasetReport,
@@ -136,25 +213,17 @@ def split_xy(
     tinfo = report.column(report.target)
     y_raw = target_as_model_input(df[report.target], tinfo, report.task)
 
-    keep = y_raw.notna()
+    df, y_raw, removed = drop_unusable_rows(
+        df, report.target, y_raw, report.task, drop_duplicates
+    )
     notes: list[str] = []
-    if (~keep).any():
-        notes.append(f"dropped {int((~keep).sum())} rows with missing target")
-    df, y_raw = df[keep], y_raw[keep]
-
-    if drop_duplicates:
-        dup = df.duplicated()
-        if dup.any():
-            notes.append(f"dropped {int(dup.sum())} exact duplicate rows")
-            df, y_raw = df[~dup], y_raw[~dup]
-
-    if report.task != "regression":
-        counts = y_raw.astype(str).value_counts()
-        rare = counts[counts < RARE_CLASS_ROWS].index
-        if len(rare):
-            mask = ~y_raw.astype(str).isin(rare)
-            notes.append(f"dropped {int((~mask).sum())} rows from {len(rare)} rare class(es)")
-            df, y_raw = df[mask], y_raw[mask]
+    if removed.missing_target or removed.unreadable_target:
+        notes.append(f"dropped {removed.missing_target + removed.unreadable_target} rows with missing target")
+    if removed.duplicates:
+        notes.append(f"dropped {removed.duplicates} exact duplicate rows")
+    if removed.small_classes:
+        notes.append(f"dropped {sum(removed.small_classes.values())} rows from "
+                     f"{len(removed.small_classes)} rare class(es): {', '.join(removed.small_classes)}")
 
     X = df[report.features()].reset_index(drop=True)
 
@@ -162,10 +231,9 @@ def split_xy(
         y = y_raw.to_numpy(dtype=float)
         info_out: dict[str, Any] = {"task": "regression", "classes": None}
     else:
-        labels = y_raw if tinfo.kind == "numeric" else y_raw.astype(str)
+        labels = class_values(y_raw, tinfo)
         classes = sorted(pd.unique(labels), key=lambda v: (str(type(v)), v))
-        lookup = {c: i for i, c in enumerate(classes)}
-        y = labels.map(lookup).to_numpy(dtype=int)
+        y = encode_target(labels, classes)
         info_out = {"task": report.task, "classes": [c.item() if hasattr(c, "item") else c for c in classes]}
     info_out["n_rows"] = int(len(X))
     info_out["notes"] = notes

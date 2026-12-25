@@ -132,6 +132,36 @@ The `.json` beside each `.joblib` lists columns, settings, scores, library
 versions and a hash of the training data. Loading needs this repository on the
 Python path. Joblib files can run code when opened, so only load trusted ones.
 
+### Model selection, tuning and leaderboard
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_autopilot.py my_data.csv --target churn
+```
+
+This drops unusable rows (and reports how many, and why), holds out 20% of the
+rows, and then uses the training part only: column checks, 5-fold CV of seven
+models, Optuna tuning of the best three, and an average of the top three if it
+is clearly better. The chosen model is scored once on the held-out rows.
+
+| task | selection metric | also reported |
+| --- | --- | --- |
+| binary | ROC-AUC | balanced accuracy |
+| multiclass | macro F1 | balanced accuracy |
+| regression | RMSE | R2 |
+
+`results/demo/<file name>/` receives `pipeline.joblib`, `pipeline.json`,
+`leaderboard.csv`, `leaderboard.txt` and `run.json`, replacing an earlier run of
+the same file. `--time-budget` (seconds, default 300) and `--max-trials` (per
+model, default 30) limit tuning only; the seven default models always run. The
+summary says which limit stopped tuning. For benchmark runs that repeat exactly
+on the same computer and library versions, remove the time limit:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_autopilot.py my_data.csv --max-trials 20 --time-budget 0
+```
+
+From Python, use `run_automl(df, target="churn")` and `result.save(folder)`.
+
 ## Baselines
 
 Smoke test (first two configured datasets, seed 0, AutoGluon limit 60 seconds):

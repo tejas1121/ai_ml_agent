@@ -51,6 +51,12 @@ def build_pipeline(
     return Pipeline(steps)
 
 
+def make_cv(task: str, folds: int = 5, seed: int = 0) -> KFold | StratifiedKFold:
+    """Shuffled K-fold, stratified by class for classification."""
+    splitter = KFold if task == "regression" else StratifiedKFold
+    return splitter(folds, shuffle=True, random_state=seed)
+
+
 def evaluate_pipeline(
     pipeline: Pipeline,
     X: pd.DataFrame,
@@ -60,11 +66,10 @@ def evaluate_pipeline(
     seed: int = 0,
 ) -> dict[str, np.ndarray]:
     """Cross-validate with the metrics for the task; higher is better for r2 and AUC."""
+    cv = make_cv(task, folds, seed)
     if task == "regression":
-        cv = KFold(folds, shuffle=True, random_state=seed)
         scoring = {"r2": "r2", "rmse": "neg_root_mean_squared_error"}
     else:
-        cv = StratifiedKFold(folds, shuffle=True, random_state=seed)
         scoring = {"roc_auc": "roc_auc" if task == "binary" else "roc_auc_ovr_weighted",
                    "balanced_accuracy": "balanced_accuracy"}
     scores = cross_validate(pipeline, X, y, cv=cv, scoring=scoring, error_score="raise")
@@ -92,7 +97,7 @@ class PipelineBundle:
 
     def predict(self, df: pd.DataFrame) -> np.ndarray:
         """Predict raw rows; classification returns the original class labels."""
-        predicted = self.pipeline.predict(df)
+        predicted = np.ravel(self.pipeline.predict(df))  # CatBoost returns a column for multiclass
         classes = self.metadata["classes"]
         return predicted if classes is None else np.array(classes)[predicted.astype(int)]
 
@@ -112,16 +117,25 @@ def save_pipeline(
     target_info: dict[str, Any],
     X: pd.DataFrame,
     y: np.ndarray,
-    config: FeatureConfig | None = None,
-    scores: dict[str, np.ndarray] | None = None,
+    config: FeatureConfig | dict[str, FeatureConfig] | None = None,
+    scores: dict[str, Any] | None = None,
 ) -> tuple[Path, Path]:
     """Write a fitted pipeline to ``path`` (.joblib) plus a readable .json description.
 
-    ``X`` and ``y`` are the training data from ``split_xy``. Returns both paths.
+    ``X`` and ``y`` are the training data from ``split_xy``. For an ensemble,
+    ``config`` maps each member to its own settings. Returns both paths.
     """
     path = Path(path)
     if path.suffix != ".joblib":
         raise ValueError("Pipeline path must end in .joblib")
+    config = config or FeatureConfig()
+    settings = (config.to_dict() if isinstance(config, FeatureConfig)
+                else {name: member.to_dict() for name, member in config.items()})
+    steps = pipeline.named_steps
+    members = (dict(steps["model"].fitted_) if "features" not in steps
+               else {None: pipeline})
+    engineered = {name: [str(n) for n in member.named_steps["features"].get_feature_names_out()]
+                  for name, member in members.items()}
     metadata = {
         "format_version": FORMAT_VERSION,
         "created_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -131,9 +145,8 @@ def save_pipeline(
         "columns": [{"name": n, "kind": k, "dayfirst": d}
                     for n, k, d in pipeline.named_steps["clean"].columns],
         "dropped_columns": {c.name: c.reason for c in report.dropped()},
-        "feature_config": (config or FeatureConfig()).to_dict(),
-        "engineered_features": [str(n) for n in
-                                pipeline.named_steps["features"].get_feature_names_out()],
+        "feature_config": settings,
+        "engineered_features": engineered.get(None, engineered),
         "model": repr(pipeline.named_steps["model"]) if "model" in pipeline.named_steps else None,
         "cv_scores": {k: [float(v) for v in values] for k, values in (scores or {}).items()},
         "n_training_rows": int(len(X)),
