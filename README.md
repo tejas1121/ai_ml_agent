@@ -168,9 +168,12 @@ proposal is evaluated on the same training-only CV folds and is kept only when
 it improves the task's selection metric by the configured margin. The held-out
 test split is still scored once, after planning finishes. Actions can change a
 model or its parameters, adjust supported feature-engineering/encoding/scaling
-settings, or try an ensemble. If Ollama or its configured model is unavailable,
-the planner is skipped and the normal AutoPilot result is returned. Attempts,
-CV scores, outcomes, timings, token counts, and reliability rates are included
+settings, try an ensemble, or modify one member of the current ensemble. Model
+responses use an action JSON schema and an 8192-token context window; seeded
+requests use the shared response cache. Repeated identical prompts reuse cached
+responses. If Ollama or its configured model is unavailable, the planner is
+skipped and the normal AutoPilot result is returned. Attempts, CV scores,
+outcomes, LLM/cache timings, token counts, and reliability rates are included
 in the leaderboard and `run.json`; warm-start suggestions are also included
 when `--warm-start` is enabled. Planning is off by default. Configure its budget
 with `--planner-iterations` (default 6), `--planner-time-budget` (default 900

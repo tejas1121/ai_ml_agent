@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 
 import numpy as np
@@ -11,7 +12,7 @@ from sklearn.linear_model import LogisticRegression
 
 from src.autopilot import automl, planner
 from src.autopilot.models import CVResult, ZooModel
-from src.llm import LLMResult
+from src.llm import LLMClient, LLMResult, OllamaProvider, ProviderResponse
 from tests.test_models import fold_data, small_zoo, table
 
 
@@ -85,15 +86,170 @@ def test_accepts_an_improving_change_model_action():
     assert outcome.details["improved"]
     assert outcome.models[0].name == "extra_trees"
     assert outcome.details["attempts"][0]["status"] == "accepted"
-    assert client.calls[0][1] == {
-        "temperature": 0.2,
-        "max_tokens": 1500,
-        "run_id": client.calls[0][1]["run_id"],
-        "seed": 41,
-    }
+    kwargs = client.calls[0][1]
+    assert kwargs["temperature"] == 0.2
+    assert kwargs["max_tokens"] == 1500
+    assert kwargs["seed"] == 41
+    assert kwargs["num_ctx"] == 8192
+    assert kwargs["format"]["type"] == "object"
     prompt = client.calls[0][0][1]["content"]
     assert "DATASET REPORT" in prompt
     assert "test leaderboard summary" in prompt
+    assert "ONE concrete value per parameter, never a range" in prompt
+    assert "Valid complete example:" in prompt
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        "```json\n"
+        '{"hypothesis":"Try one model.","action":{"type":"change_model",'
+        '"family":"extra_trees"}}\n```',
+        'The proposal is {"hypothesis":"Try one model.",'
+        '"action":{"type":"change_model","family":"extra_trees"}} as requested.',
+    ],
+)
+def test_parser_extracts_json_from_fences_and_surrounding_prose(response):
+    hypothesis, action = planner._parse_proposal(response)
+
+    assert hypothesis == "Try one model."
+    assert action == {"type": "change_model", "family": "extra_trees"}
+
+
+def _extra_trees_parameters(**overrides):
+    return {
+        "n_estimators": 400,
+        "min_samples_leaf": 4,
+        "max_features": "sqrt",
+        "class_weight": None,
+        **overrides,
+    }
+
+
+def test_numeric_string_parameters_are_coerced(monkeypatch):
+    data, selected, initial, results = candidates()
+    client = MockLLM(
+        [
+            proposal(
+                {
+                    "type": "change_model",
+                    "family": "extra_trees",
+                    "parameters": _extra_trees_parameters(
+                        n_estimators="400", min_samples_leaf="4"
+                    ),
+                }
+            )
+        ]
+    )
+    monkeypatch.setattr(
+        planner,
+        "cross_validate_model",
+        lambda model, _data, before_fold=None: CVResult(
+            model, [0.9] * 3, [0.9] * 3, [np.zeros((2, 2))] * 3, 0.01
+        ),
+    )
+
+    outcome = planner.run_planner(
+        data,
+        selected,
+        initial,
+        results,
+        "",
+        [],
+        warm_start_enabled=False,
+        iterations=1,
+        time_budget=None,
+        allow_ensemble=False,
+        client=client,
+    )
+
+    assert outcome.details["improved"]
+    assert outcome.models[0].estimator.n_estimators == 400
+    assert outcome.models[0].estimator.min_samples_leaf == 4
+
+
+def test_range_value_has_field_error_and_is_sent_in_repair_prompt():
+    response = proposal(
+        {
+            "type": "change_model",
+            "family": "extra_trees",
+            "parameters": _extra_trees_parameters(
+                n_estimators="int from 400 to 500"
+            ),
+        }
+    )
+    client = MockLLM(
+        [
+            response,
+            proposal({"type": "change_model", "family": "extra_trees"}),
+        ]
+    )
+
+    outcome = execute(client)
+
+    expected_error = (
+        "n_estimators must be an integer between 100 and 500 in steps of 100; "
+        "you gave 'int from 400 to 500'"
+    )
+    assert outcome.details["attempts"][0]["status"] == "invalid_action"
+    assert outcome.details["attempts"][0]["error"] == expected_error
+    assert outcome.details["attempts"][0]["raw_response"] == response
+    assert expected_error in client.calls[1][0][1]["content"]
+
+
+def test_identical_invalid_repair_stops_the_iteration_early():
+    invalid = proposal(
+        {
+            "type": "change_model",
+            "family": "extra_trees",
+            "parameters": _extra_trees_parameters(
+                n_estimators="int from 400 to 500"
+            ),
+        }
+    )
+    client = MockLLM([invalid, invalid, invalid])
+
+    outcome = execute(client)
+
+    assert len(client.calls) == 2
+    assert len(outcome.details["attempts"]) == 2
+    assert all(item["status"] == "invalid_action" for item in outcome.details["attempts"])
+    assert "identical invalid action" in outcome.details["attempts"][1]["error"]
+
+
+def test_invalid_response_is_saved_truncated():
+    malformed = "not json " + "x" * 1500
+    client = MockLLM([malformed, proposal({"type": "change_model", "family": "extra_trees"})])
+
+    outcome = execute(client)
+
+    raw = outcome.details["attempts"][0]["raw_response"]
+    assert len(raw) == 1000
+    assert raw.endswith("...")
+
+
+def test_evaluation_failure_saves_raw_response_for_diagnostics(monkeypatch):
+    response = proposal(
+        {
+            "type": "change_model",
+            "family": "extra_trees",
+            "parameters": _extra_trees_parameters(),
+        }
+    )
+    client = MockLLM(
+        [response, proposal({"type": "change_model", "family": "extra_trees"})]
+    )
+    def fail_first_evaluation(model, data, before_fold=None):
+        raise RuntimeError("controlled CV failure")
+
+    monkeypatch.setattr(planner, "cross_validate_model", fail_first_evaluation)
+
+    outcome = execute(client)
+
+    failed_attempt = outcome.details["attempts"][0]
+    assert failed_attempt["status"] == "evaluation_error"
+    assert failed_attempt["raw_response"] == response
+    assert "controlled CV failure" in failed_attempt["error"]
 
 
 def test_rejects_an_action_below_the_improvement_margin():
@@ -158,6 +314,179 @@ def test_unavailable_ollama_skips_without_changing_the_starting_result(message):
     assert not outcome.details["improved"]
     assert outcome.models[0].name == "logistic_regression"
     assert "Ollama" in outcome.details["reason"]
+
+
+def test_modify_member_re_evaluates_the_complete_ensemble(monkeypatch):
+    data, _, _, results = candidates()
+    members = [results["logistic_regression"].model, results["extra_trees"].model]
+    ensemble_model = ZooModel(
+        "ensemble(logistic_regression + extra_trees)", "ensemble", None
+    )
+    initial = CVResult(
+        ensemble_model,
+        [0.6] * 3,
+        [0.6] * 3,
+        [np.zeros((2, 2))] * 3,
+        0.02,
+    )
+    client = MockLLM(
+        [
+            proposal(
+                {
+                    "type": "modify_member",
+                    "member": "extra_trees",
+                    "parameters": _extra_trees_parameters(n_estimators=200),
+                }
+            )
+        ]
+    )
+
+    def evaluate_member(model, _data, before_fold=None):
+        return CVResult(
+            model, [0.9] * 3, [0.9] * 3, [np.zeros((2, 2))] * 3, 0.01
+        )
+
+    def evaluate_ensemble(member_results, _data):
+        return CVResult(
+            ensemble_model,
+            [0.8] * 3,
+            [0.8] * 3,
+            [np.zeros((2, 2))] * 3,
+            0.03,
+        )
+
+    monkeypatch.setattr(planner, "cross_validate_model", evaluate_member)
+    monkeypatch.setattr(planner, "average_results", evaluate_ensemble)
+
+    outcome = planner.run_planner(
+        data,
+        members,
+        initial,
+        results,
+        "",
+        [],
+        warm_start_enabled=False,
+        iterations=1,
+        time_budget=None,
+        allow_ensemble=True,
+        client=client,
+    )
+
+    assert outcome.details["improved"]
+    assert [model.name for model in outcome.models] == [
+        "logistic_regression",
+        "extra_trees",
+    ]
+    assert outcome.models[1].estimator.n_estimators == 200
+    assert outcome.details["attempts"][0]["cv_score"] == pytest.approx(0.8)
+    assert "current_ensemble_members" in client.calls[0][0][1]["content"]
+
+
+class CountingProvider:
+    def __init__(self, response):
+        self.response = response
+        self.calls = []
+
+    def chat(
+        self, messages, temperature, max_tokens, seed, num_ctx=None, format=None
+    ):
+        self.calls.append(
+            {
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+                "seed": seed,
+                "num_ctx": num_ctx,
+                "format": format,
+            }
+        )
+        return ProviderResponse(self.response, 12, 8)
+
+
+def test_identical_planner_rerun_uses_response_cache(tmp_path):
+    provider = CountingProvider(
+        proposal({"type": "change_model", "family": "extra_trees"})
+    )
+    client = LLMClient(
+        _provider=provider,
+        _cache_dir=tmp_path / "cache",
+        _log_db_path=tmp_path / "llm_calls.db",
+    )
+
+    first = execute(client)
+    second = execute(client)
+
+    assert len(provider.calls) == 1
+    assert not first.details["attempts"][0]["cached"]
+    assert second.details["attempts"][0]["cached"]
+    assert second.details["attempts"][0]["llm_seconds"] < 0.1
+    assert first.models[0].name == second.models[0].name
+    assert first.cv.mean == second.cv.mean
+    assert provider.calls[0]["num_ctx"] == 8192
+    assert provider.calls[0]["format"]["type"] == "object"
+
+
+def test_legacy_cache_key_is_unchanged_when_options_are_omitted(tmp_path):
+    client = LLMClient(
+        _provider=CountingProvider("{}"),
+        _cache_dir=tmp_path / "cache",
+        _log_db_path=tmp_path / "llm_calls.db",
+    )
+    messages = [{"role": "user", "content": "same request"}]
+    legacy_input = json.dumps(
+        [client.model, messages, 0.2, 1500, 7],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    legacy_key = hashlib.sha256(legacy_input.encode("utf-8")).hexdigest()
+
+    assert client._cache_key(messages, 0.2, 1500, 7) == legacy_key
+    assert client._cache_key(
+        messages, 0.2, 1500, 7, num_ctx=8192, format={"type": "object"}
+    ) != legacy_key
+
+
+def test_ollama_request_omits_optional_fields_by_default(monkeypatch):
+    captured = {}
+
+    class Response:
+        ok = True
+        text = ""
+
+        @staticmethod
+        def json():
+            return {
+                "message": {"content": "{}"},
+                "prompt_eval_count": 1,
+                "eval_count": 1,
+            }
+
+    def post(url, *, json, timeout):
+        captured.update(url=url, json=json, timeout=timeout)
+        return Response()
+
+    monkeypatch.setattr("src.llm.requests.post", post)
+    provider = OllamaProvider("http://localhost:11434", "test-model", 3)
+    provider.chat([{"role": "user", "content": "hello"}], 0.2, 1500, 7)
+
+    assert captured["json"] == {
+        "model": "test-model",
+        "messages": [{"role": "user", "content": "hello"}],
+        "stream": False,
+        "options": {"temperature": 0.2, "num_predict": 1500, "seed": 7},
+    }
+    schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
+    provider.chat(
+        [{"role": "user", "content": "hello"}],
+        0.2,
+        1500,
+        7,
+        num_ctx=8192,
+        format=schema,
+    )
+    assert captured["json"]["options"]["num_ctx"] == 8192
+    assert captured["json"]["format"] == schema
 
 
 @pytest.fixture

@@ -56,6 +56,7 @@ from src.autopilot.target import TargetResult, detect_target, detect_task_type
 from src.autopilot.tuning import (
     TRIAL_LIMIT,
     TuningResult,
+    normalize_search_parameters,
     tune_models,
     tuning_summary,
     validate_warm_start_parameters,
@@ -176,6 +177,24 @@ def holdout_split(table: ModellingTable, test_size: float = 0.2,
     return train.reset_index(drop=True), test.reset_index(drop=True)
 
 
+def _planner_leaderboard_summary(board: Leaderboard) -> str:
+    """Provide deterministic CV facts without volatile timings or test scores."""
+    def score(value: float | None) -> str:
+        return "-" if value is None else f"{value:.6f}"
+
+    lines = [f"Task: {board.task}; selection metric: {board.metric.name}."]
+    for row in board.ranked():
+        if row.status != "ok":
+            lines.append(f"{row.model}: failed ({row.error})")
+            continue
+        lines.append(
+            f"{row.model}: stage={row.stage}, CV={score(row.cv_mean)}, "
+            f"std={score(row.cv_std)}, secondary={score(row.cv_secondary)}, "
+            f"trials={row.trials}, selected={row.selected}."
+        )
+    return "\n".join(lines)
+
+
 def search_models(
     train: pd.DataFrame,
     target: str,
@@ -288,6 +307,13 @@ def search_models(
         if not parameters:
             suggestion["skip_reason"] = "no tuned parameters were stored"
             continue
+        original_parameters = dict(parameters)
+        parameters = normalize_search_parameters(
+            family, model.estimator, parameters, snap=True
+        )
+        suggestion["parameters"] = parameters
+        if parameters != original_parameters:
+            suggestion["original_parameters"] = original_parameters
         valid, reason = validate_warm_start_parameters(
             family, model.estimator, parameters
         )
@@ -418,7 +444,7 @@ def search_models(
             chosen,
             chosen_cv,
             final,
-            board.to_text(),
+            _planner_leaderboard_summary(board),
             suggestions if warm_start else [],
             warm_start_enabled=warm_start,
             iterations=planner_iterations,
@@ -460,7 +486,8 @@ def search_models(
                 f"{' (repair)' if attempt['repair'] else ''}: "
                 f"{attempt['hypothesis'] or '-'} | {action_text} | "
                 f"{attempt['status']} | CV {score_text} | "
-                f"accepted={attempt['accepted']} | {attempt['seconds']:.2f}s | "
+                f"accepted={attempt['accepted']} | {attempt['seconds']:.2f}s total "
+                f"({attempt['llm_seconds']:.3f}s LLM; cached={attempt['cached']}) | "
                 f"tokens={attempt['prompt_tokens']}/{attempt['completion_tokens']}"
             )
         reliability = planner_details["reliability"]
