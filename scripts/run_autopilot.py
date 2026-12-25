@@ -58,6 +58,12 @@ def main(argv: list[str] | None = None) -> int:
         default=10.0,
         help="maximum z-scored distance for warm-start datasets (default 10)",
     )
+    parser.add_argument(
+        "--warm-start-near-duplicate-distance",
+        type=_not_negative,
+        default=0.05,
+        help="exclude datasets closer than this distance as near-duplicates (default 0.05)",
+    )
     parser.add_argument("--drop", nargs="*", default=[], help="columns to exclude")
     parser.add_argument("--keep", nargs="*", default=[], help="columns to keep even if flagged")
     parser.add_argument("--out", type=Path, help="output folder")
@@ -73,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
         ensemble=not args.no_ensemble, drop_columns=args.drop, keep_columns=args.keep,
         warm_start=args.warm_start,
         warm_start_max_distance=args.warm_start_max_distance,
+        warm_start_near_duplicate_distance=args.warm_start_near_duplicate_distance,
         progress=lambda message: print(message, flush=True),
     )
     for warning in result.details["warnings"]:

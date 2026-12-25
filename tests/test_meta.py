@@ -16,7 +16,7 @@ from sklearn.linear_model import LogisticRegression
 
 from src.autopilot import automl, meta
 from src.autopilot.clean import split_xy
-from src.autopilot.inspect import inspect_dataset
+from src.autopilot.inspect import inspect_dataset, load_table
 from src.autopilot.models import ZooModel
 from src.profiler import meta_features as profiler_meta_features
 from src.profiler import profile_dataset
@@ -103,11 +103,49 @@ def test_training_hash_ignores_row_order_and_includes_target():
     assert _metadata("regression", "regression")["n_classes"] == 0
 
 
+def test_training_hash_is_independent_of_table_format_and_column_order(tmp_path):
+    frame = pd.DataFrame({
+        "amount": [1, 2, 3],
+        "category": ["a", "b", "a"],
+        "target": ["no", "yes", "no"],
+    })
+    csv_path = tmp_path / "table.csv"
+    xlsx_path = tmp_path / "table.xlsx"
+    parquet_path = tmp_path / "table.parquet"
+    json_path = tmp_path / "table.json"
+    frame.to_csv(csv_path, index=False)
+    frame.assign(amount=frame["amount"].astype(float)).loc[
+        [2, 0, 1], ["target", "amount", "category"]
+    ].to_excel(xlsx_path, index=False)
+    frame.loc[[1, 2, 0], ["category", "target", "amount"]].to_parquet(
+        parquet_path, index=False
+    )
+    frame.assign(amount=frame["amount"].astype(str)).loc[
+        [1, 0, 2], ["amount", "target", "category"]
+    ].to_json(
+        json_path, orient="records"
+    )
+
+    hashes = []
+    for path in (csv_path, xlsx_path, parquet_path, json_path):
+        loaded = load_table(path)
+        hashes.append(
+            meta.compute_meta_features(
+                loaded.drop(columns="target"), loaded["target"], "binary"
+            )["dataset_hash"]
+        )
+    assert len(set(hashes)) == 1
+
+
 def test_autopilot_memory_round_trip_and_leave_one_dataset_out(tmp_path):
     database = tmp_path / "autopilot_memory.db"
     current = _metadata("current")
     same = _metadata("current")
-    neighbors = [_metadata(f"neighbor-{index}") for index in range(3)]
+    neighbors = []
+    for index in range(3):
+        neighbor = _metadata(f"neighbor-{index}")
+        neighbor["features"][0] += 100 * (index + 1)
+        neighbors.append(neighbor)
     other_task = _metadata("other-task", "multiclass")
     records = [{
         "model_family": "logistic_regression",
@@ -144,11 +182,16 @@ def test_autopilot_memory_round_trip_and_leave_one_dataset_out(tmp_path):
     assert [item["dataset_hash"] for item in nearest] == [
         "neighbor-0", "neighbor-1", "neighbor-2"
     ]
-    assert all(item["distance"] == 0 for item in nearest)
+    assert all(math.isfinite(item["distance"]) for item in nearest)
     suggestions = meta.suggest_warm_start(current, "binary", k=3, db_path=database)
     assert suggestions[0]["model_family"] == "logistic_regression"
     assert suggestions[0]["parameters"] == records[0]["best_parameters"]
     assert suggestions[0]["source_dataset_hash"] == "neighbor-0"
+    context = meta.retrieve_warm_start_context(current, "binary", db_path=database)
+    assert context["reference_count"] == 3
+    assert [item["dataset_hash"] for item in context["near_duplicate_datasets"]] == [
+        "current"
+    ]
 
 
 def test_warm_start_skips_and_reports_when_fewer_than_three_prior_datasets(
@@ -164,6 +207,8 @@ def test_warm_start_skips_and_reports_when_fewer_than_three_prior_datasets(
     current = meta.compute_meta_features(X_train, y_train, "binary")
     for index in range(2):
         memory_metadata = dict(current, dataset_hash=f"neighbor-{index}")
+        memory_metadata["features"] = list(current["features"])
+        memory_metadata["features"][1] += 2 * (index + 1)
         meta.save_autopilot_run(
             memory_metadata,
             [{"model_family": "logistic_regression", "cv_score": 0.9,
@@ -174,6 +219,7 @@ def test_warm_start_skips_and_reports_when_fewer_than_three_prior_datasets(
     context = meta.retrieve_warm_start_context(current, "binary", db_path=database)
     assert context["status"] == "skipped"
     assert context["candidate_count"] == 2
+    assert context["reference_count"] == 2
     assert context["retrieved_datasets"] == []
     assert "found 2" in context["skip_reason"]
     assert [candidate["status"] for candidate in context["candidate_datasets"]] == [
@@ -190,9 +236,51 @@ def test_warm_start_skips_and_reports_when_fewer_than_three_prior_datasets(
     )
     assert result.details["warm_start"]["status"] == "skipped"
     assert result.details["warm_start"]["candidate_count"] == 2
+    assert result.details["warm_start"]["reference_count"] == 2
     assert result.details["warm_start"]["suggestions"] == []
     assert "found 2" in result.details["warm_start"]["skip_reason"]
     assert "Need at least 3 previous same-task datasets" in result.leaderboard.to_text()
+
+
+def test_near_duplicates_are_excluded_before_minimum_reference_count(tmp_path):
+    database = tmp_path / "autopilot_memory.db"
+    features = [100.0, 8.0, 4.0, 4.0, 0.1, 0.4, 1.0, 3.0]
+    current = _custom_metadata("current", features)
+    records = [{
+        "model_family": "logistic_regression",
+        "cv_score": 0.9,
+        "best_parameters": {"C": 1.0},
+    }]
+    meta.save_autopilot_run(current, records, database)
+    meta.save_autopilot_run(
+        _custom_metadata("near-copy", features), records, database
+    )
+    for index in range(2):
+        distinct = list(features)
+        distinct[1] += 2 * (index + 1)
+        meta.save_autopilot_run(
+            _custom_metadata(f"distinct-{index}", distinct), records, database
+        )
+
+    context = meta.retrieve_warm_start_context(
+        current, "binary", db_path=database
+    )
+    assert context["candidate_count"] == 4
+    assert context["reference_count"] == 2
+    assert context["status"] == "skipped"
+    assert "found 2" in context["skip_reason"]
+    assert {
+        item["dataset_hash"] for item in context["near_duplicate_datasets"]
+    } == {"current", "near-copy"}
+    assert all(
+        item["status"] == "excluded: near-duplicate"
+        and item["distance"] == 0
+        for item in context["near_duplicate_datasets"]
+    )
+    assert {
+        item["dataset_hash"] for item in context["candidate_datasets"]
+        if item["status"] != "excluded: near-duplicate"
+    } == {"distinct-0", "distinct-1"}
 
 
 def test_warm_start_ignores_and_reports_neighbors_beyond_threshold(tmp_path):
@@ -200,7 +288,7 @@ def test_warm_start_ignores_and_reports_neighbors_beyond_threshold(tmp_path):
     features = [100.0, 8.0, 4.0, 4.0, 0.1, 0.4, 1.0, 3.0]
     current = _custom_metadata("current", features)
     candidate_features = {
-        "close": features,
+        "close": [100.0, 8.0, 4.0, 4.0, 0.12, 0.4, 1.0, 3.0],
         "far-a": [100.0, 8.0, 4.0, 4.0, 0.8, 0.4, 1.0, 3.0],
         "far-b": [100.0, 8.0, 4.0, 4.0, 0.9, 0.4, 1.0, 3.0],
     }
@@ -223,6 +311,7 @@ def test_warm_start_ignores_and_reports_neighbors_beyond_threshold(tmp_path):
     assert len(context["candidate_datasets"]) == 3
     assert all(math.isfinite(item["distance"]) for item in context["candidate_datasets"])
     assert all(item["status"] == "too_far" for item in context["too_far_datasets"])
+    assert context["near_duplicate_datasets"] == []
     suggestions = meta.suggest_warm_start(
         current,
         "binary",
@@ -315,10 +404,12 @@ def test_cli_exposes_opt_in_warm_start_flag(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "run_automl", fake_run_automl)
     assert cli.main([
         "input.csv", "--warm-start", "--warm-start-max-distance", "6.5",
+        "--warm-start-near-duplicate-distance", "0.025",
         "--out", str(tmp_path / "out"),
     ]) == 0
     assert observed["warm_start"] is True
     assert observed["warm_start_max_distance"] == 6.5
+    assert observed["warm_start_near_duplicate_distance"] == 0.025
 
 
 def test_warm_start_does_not_change_cv_top_three_tuned_models(tmp_path, monkeypatch):
@@ -369,6 +460,8 @@ def test_warm_start_does_not_change_cv_top_three_tuned_models(tmp_path, monkeypa
     ]
     for index in range(3):
         memory_metadata = dict(metadata, dataset_hash=f"previous-{index}")
+        memory_metadata["features"] = list(metadata["features"])
+        memory_metadata["features"][1] += index + 1
         meta.save_autopilot_run(memory_metadata, seed_records)
 
     scores = {
@@ -441,12 +534,24 @@ def test_warm_start_suggestion_is_an_early_optuna_trial(tmp_path, monkeypatch):
     previous = meta.compute_meta_features(X_train, y_train, "binary")
     warm_parameters = {"C": 1.5, "class_weight": "balanced"}
     for index in range(3):
+        features = list(previous["features"])
+        features[1] += index + 1
         meta.save_autopilot_run(
-            dict(previous, dataset_hash=f"previous-dataset-{index}"),
+            dict(
+                previous,
+                dataset_hash=f"previous-dataset-{index}",
+                features=features,
+            ),
             [{"model_family": "logistic_regression", "cv_score": 0.9,
               "best_parameters": warm_parameters}],
             database,
         )
+    meta.save_autopilot_run(
+        dict(previous, dataset_hash="legacy-format-copy"),
+        [{"model_family": "logistic_regression", "cv_score": 0.9,
+          "best_parameters": warm_parameters}],
+        database,
+    )
     evaluated = []
     original = automl.cross_validate_model
 
@@ -472,6 +577,10 @@ def test_warm_start_suggestion_is_an_early_optuna_trial(tmp_path, monkeypatch):
     assert len(warm_trials) == 1
     assert warm_trials[0]["parameters"] == warm_parameters
     assert len(result.details["warm_start"]["retrieved_datasets"]) == 3
+    assert {
+        item["dataset_hash"]
+        for item in result.details["warm_start"]["near_duplicate_datasets"]
+    } == {"legacy-format-copy"}
     suggestion = result.details["warm_start"]["suggestions"][0]
     assert suggestion["model_family"] == "logistic_regression"
     assert suggestion["enqueued"] and suggestion["used"]

@@ -5,10 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import numbers
+import re
 import sqlite3
+import unicodedata
 from collections import defaultdict
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from statistics import median
 from typing import Any, Mapping, Sequence
@@ -24,7 +28,10 @@ DEFAULT_MEMORY_DB = PROJECT_ROOT / "results" / "demo" / "autopilot_memory.db"
 PROFILE_FEATURE_COUNT = 8
 MIN_REFERENCE_DATASETS = 3
 DEFAULT_MAX_DISTANCE = 10.0
+DEFAULT_NEAR_DUPLICATE_DISTANCE = 0.05
 TASK_TYPES = {"binary", "multiclass", "regression"}
+_NUMERIC_TEXT = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_ISO_DATE_TEXT = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[Tt ].*)?$")
 
 
 def _database_path(db_path: str | Path | None) -> Path:
@@ -44,26 +51,104 @@ def _database_path(db_path: str | Path | None) -> Path:
     return resolved
 
 
+def _canonical_decimal(number: Decimal) -> str:
+    if number == 0:
+        return "0"
+    text = format(number, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text
+
+
+def _canonical_scalar(value: Any) -> list[str]:
+    missing = pd.isna(value)
+    if isinstance(missing, (bool, np.bool_)) and missing:
+        return ["null", ""]
+    if isinstance(value, (bool, np.bool_)):
+        return ["boolean", "true" if value else "false"]
+    if isinstance(value, (pd.Timestamp, datetime, date, np.datetime64)):
+        timestamp = pd.Timestamp(value)
+        if timestamp.tzinfo is not None:
+            timestamp = timestamp.tz_convert("UTC")
+        return ["datetime", timestamp.isoformat()]
+    if isinstance(value, (numbers.Real, Decimal)) and not isinstance(value, bool):
+        try:
+            number = Decimal(str(value))
+        except InvalidOperation as error:
+            raise ValueError(f"Cannot canonicalize numeric training value {value!r}.") from error
+        if number.is_nan():
+            return ["null", ""]
+        if not number.is_finite():
+            return ["number", str(number).lower()]
+        return ["number", _canonical_decimal(number)]
+
+    text = unicodedata.normalize("NFC", str(value).strip())
+    if not text:
+        return ["null", ""]
+    folded = text.casefold()
+    boolean_values = {
+        "true": "true", "false": "false",
+        "yes": "true", "no": "false",
+        "y": "true", "n": "false",
+    }
+    if folded in boolean_values:
+        return ["boolean", boolean_values[folded]]
+    if _NUMERIC_TEXT.fullmatch(text):
+        try:
+            number = Decimal(text)
+        except InvalidOperation:
+            return ["string", text]
+        if number.is_finite():
+            return ["number", _canonical_decimal(number)]
+    if _ISO_DATE_TEXT.fullmatch(text):
+        try:
+            timestamp = pd.Timestamp(text)
+        except (TypeError, ValueError):
+            pass
+        else:
+            if not pd.isna(timestamp):
+                if timestamp.tzinfo is not None:
+                    timestamp = timestamp.tz_convert("UTC")
+                return ["datetime", timestamp.isoformat()]
+    if isinstance(value, (Mapping, list, tuple)):
+        return [
+            "json",
+            json.dumps(value, sort_keys=True, separators=(",", ":"), default=str),
+        ]
+    return ["string", text]
+
+
 def _training_data_hash(
     X_train: pd.DataFrame, y_train: pd.Series, task_type: str
 ) -> str:
-    target_column = "__autopilot_target__"
-    while target_column in X_train.columns:
-        target_column = "_" + target_column
-    rows = X_train.reset_index(drop=True).copy()
-    rows[target_column] = y_train.reset_index(drop=True)
-    row_hashes = pd.util.hash_pandas_object(
-        rows, index=False, categorize=True
-    ).to_numpy(dtype=np.uint64)
-    row_hashes.sort()
-    schema = {
+    columns = [
+        (unicodedata.normalize("NFC", str(column).strip()), position)
+        for position, column in enumerate(X_train.columns)
+    ]
+    columns.sort(key=lambda item: item[0])
+    column_names = [name for name, _ in columns]
+    canonical_columns = [
+        [
+            _canonical_scalar(value)
+            for value in X_train.iloc[:, position].array
+        ]
+        for _, position in columns
+    ]
+    canonical_target = [_canonical_scalar(value) for value in y_train.array]
+    rows = []
+    for row_index in range(len(X_train)):
+        values = [column[row_index] for column in canonical_columns]
+        values.append(canonical_target[row_index])
+        rows.append(json.dumps(values, separators=(",", ":"), ensure_ascii=False))
+    payload = {
         "task_type": task_type,
-        "columns": [(str(column), str(dtype)) for column, dtype in X_train.dtypes.items()],
+        "columns": column_names,
+        "rows": sorted(rows),
     }
-    digest = hashlib.sha256()
-    digest.update(json.dumps(schema, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
-    digest.update(row_hashes.astype("<u8", copy=False).tobytes())
-    return digest.hexdigest()
+    encoded = json.dumps(
+        payload, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def compute_meta_features(
@@ -207,22 +292,28 @@ def retrieve_warm_start_context(
     k: int = 3,
     max_distance: float = DEFAULT_MAX_DISTANCE,
     db_path: str | Path | None = None,
+    near_duplicate_distance: float = DEFAULT_NEAR_DUPLICATE_DISTANCE,
 ) -> dict[str, Any]:
     """Rank same-task datasets and explain which can safely warm-start this run."""
     if k < 0:
         raise ValueError("k must be non-negative.")
     if not math.isfinite(max_distance) or max_distance < 0:
         raise ValueError("max_distance must be a finite non-negative number.")
+    if not math.isfinite(near_duplicate_distance) or near_duplicate_distance < 0:
+        raise ValueError("near_duplicate_distance must be a finite non-negative number.")
     target_features, target_classes = _validate_metadata(metadata, task_type)
     target_vector = _distance_vector([*target_features, float(target_classes)])
     empty_context: dict[str, Any] = {
         "candidate_count": 0,
+        "reference_count": 0,
         "candidate_datasets": [],
         "retrieved_datasets": [],
         "too_far_datasets": [],
+        "near_duplicate_datasets": [],
         "skip_reason": "",
         "status": "skipped",
         "max_distance": float(max_distance),
+        "near_duplicate_distance": float(near_duplicate_distance),
     }
     database = _database_path(db_path).resolve()
     if not database.is_file():
@@ -253,8 +344,6 @@ def retrieve_warm_start_context(
     current_hash = str(metadata.get("dataset_hash", ""))
     vectors_by_dataset: dict[str, list[list[float]]] = defaultdict(list)
     for dataset_hash, features_json in rows:
-        if dataset_hash == current_hash:
-            continue
         try:
             vector = _distance_vector(json.loads(features_json))
         except (TypeError, ValueError) as error:
@@ -264,7 +353,8 @@ def retrieve_warm_start_context(
         vectors_by_dataset[str(dataset_hash)].append(vector)
     if not vectors_by_dataset:
         empty_context["skip_reason"] = (
-            "Need at least 3 previous same-task datasets; found 0."
+            f"Need at least {MIN_REFERENCE_DATASETS} previous same-task datasets "
+            "after excluding near-duplicates; found 0."
         )
         return empty_context
 
@@ -275,46 +365,71 @@ def retrieve_warm_start_context(
         ]
         for dataset_hash, vectors in vectors_by_dataset.items()
     }
-    all_vectors = list(dataset_vectors.values())
+    scale_vectors = [
+        vector for dataset_hash, vector in dataset_vectors.items()
+        if dataset_hash != current_hash
+    ]
     scales: list[float] = []
-    for index in range(PROFILE_FEATURE_COUNT + 1):
-        values = [vector[index] for vector in all_vectors]
-        mean = sum(values) / len(values)
-        deviation = math.hypot(*(value - mean for value in values)) / math.sqrt(len(values))
-        fallback = max(
-            0.1 * max(median(abs(value) for value in values), abs(target_vector[index]), 1.0),
-            0.1,
-        )
-        scales.append(
-            deviation
-            if (
-                len(all_vectors) >= MIN_REFERENCE_DATASETS
-                and deviation > max(1e-8, fallback * 1e-6)
+    if scale_vectors:
+        for index in range(PROFILE_FEATURE_COUNT + 1):
+            values = [vector[index] for vector in scale_vectors]
+            mean = sum(values) / len(values)
+            deviation = math.hypot(
+                *(value - mean for value in values)
+            ) / math.sqrt(len(values))
+            fallback = max(
+                0.1 * max(
+                    median(abs(value) for value in values),
+                    abs(target_vector[index]),
+                    1.0,
+                ),
+                0.1,
             )
-            else fallback
-        )
+            scales.append(
+                deviation
+                if (
+                    len(scale_vectors) >= MIN_REFERENCE_DATASETS
+                    and deviation > max(1e-8, fallback * 1e-6)
+                )
+                else fallback
+            )
 
-    distances = {
-        dataset_hash: math.hypot(
-            *(
-                (vector[index] - target_vector[index]) / scales[index]
-                for index in range(PROFILE_FEATURE_COUNT + 1)
+    distances = {}
+    for dataset_hash, vector in dataset_vectors.items():
+        if dataset_hash == current_hash:
+            distances[dataset_hash] = 0.0
+        else:
+            distances[dataset_hash] = math.hypot(
+                *(
+                    (vector[index] - target_vector[index]) / scales[index]
+                    for index in range(PROFILE_FEATURE_COUNT + 1)
+                )
             )
-        )
-        for dataset_hash, vector in dataset_vectors.items()
-    }
     ordered = sorted(distances, key=lambda dataset: (distances[dataset], dataset))
-    enough_references = len(dataset_vectors) >= MIN_REFERENCE_DATASETS
+    near_duplicates = {
+        dataset_hash for dataset_hash in ordered
+        if (
+            dataset_hash == current_hash
+            or distances[dataset_hash] < near_duplicate_distance
+        )
+    }
+    reference_count = len(dataset_vectors) - len(near_duplicates)
+    enough_references = reference_count >= MIN_REFERENCE_DATASETS
     within_threshold = [
         dataset_hash for dataset_hash in ordered
-        if distances[dataset_hash] <= max_distance
+        if (
+            dataset_hash not in near_duplicates
+            and distances[dataset_hash] <= max_distance
+        )
     ]
     retrieved = within_threshold[:k] if enough_references else []
     retrieved_set = set(retrieved)
     candidates = []
     for dataset_hash in ordered:
         distance = distances[dataset_hash]
-        if distance > max_distance:
+        if dataset_hash in near_duplicates:
+            status = "excluded: near-duplicate"
+        elif distance > max_distance:
             status = "too_far"
         elif not enough_references:
             status = "skipped_insufficient_memory"
@@ -331,19 +446,26 @@ def retrieve_warm_start_context(
         skip_reason = "Neighbor limit is zero."
     elif not enough_references:
         skip_reason = (
-            f"Need at least {MIN_REFERENCE_DATASETS} previous same-task datasets; "
-            f"found {len(dataset_vectors)}."
+            f"Need at least {MIN_REFERENCE_DATASETS} previous same-task datasets "
+            "after excluding near-duplicates; "
+            f"found {reference_count}."
         )
     elif not retrieved:
         skip_reason = f"No same-task dataset was within distance {max_distance:g}."
     return {
         "candidate_count": len(dataset_vectors),
+        "reference_count": reference_count,
         "candidate_datasets": candidates,
         "retrieved_datasets": [item for item in candidates if item["status"] == "retrieved"],
         "too_far_datasets": [item for item in candidates if item["status"] == "too_far"],
+        "near_duplicate_datasets": [
+            item for item in candidates
+            if item["status"] == "excluded: near-duplicate"
+        ],
         "skip_reason": skip_reason,
         "status": "ready" if not skip_reason else "skipped",
         "max_distance": float(max_distance),
+        "near_duplicate_distance": float(near_duplicate_distance),
     }
 
 
@@ -354,10 +476,11 @@ def retrieve_nearest_datasets(
     db_path: str | Path | None = None,
     *,
     max_distance: float = DEFAULT_MAX_DISTANCE,
+    near_duplicate_distance: float = DEFAULT_NEAR_DUPLICATE_DISTANCE,
 ) -> list[dict[str, Any]]:
-    """Return eligible nearest same-task datasets, excluding this training-data hash."""
+    """Return nearest same-task datasets, excluding exact and near duplicates."""
     context = retrieve_warm_start_context(
-        metadata, task_type, k, max_distance, db_path
+        metadata, task_type, k, max_distance, db_path, near_duplicate_distance
     )
     return context["retrieved_datasets"]
 
@@ -369,12 +492,13 @@ def suggest_warm_start(
     db_path: str | Path | None = None,
     *,
     max_distance: float = DEFAULT_MAX_DISTANCE,
+    near_duplicate_distance: float = DEFAULT_NEAR_DUPLICATE_DISTANCE,
     retrieval_context: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Rank model families from the k nearest same-task datasets and return parameters."""
     _validate_metadata(metadata, task_type)
     context = retrieval_context or retrieve_warm_start_context(
-        metadata, task_type, k, max_distance, db_path
+        metadata, task_type, k, max_distance, db_path, near_duplicate_distance
     )
     neighbors = context["retrieved_datasets"]
     if not neighbors:

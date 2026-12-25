@@ -191,6 +191,9 @@ def search_models(
     progress: Callable[[str], None] = lambda message: None,
     warm_start: bool = False,
     warm_start_max_distance: float = autopilot_meta.DEFAULT_MAX_DISTANCE,
+    warm_start_near_duplicate_distance: float = (
+        autopilot_meta.DEFAULT_NEAR_DUPLICATE_DISTANCE
+    ),
 ) -> SearchResult:
     """Choose a model using training rows only."""
     report = inspect_dataset(train, target=target, task=task,
@@ -202,18 +205,31 @@ def search_models(
     meta_features = autopilot_meta.compute_meta_features(X, y, task)
     if not math.isfinite(warm_start_max_distance) or warm_start_max_distance < 0:
         raise ValueError("warm_start_max_distance must be a finite non-negative number.")
+    if (
+        not math.isfinite(warm_start_near_duplicate_distance)
+        or warm_start_near_duplicate_distance < 0
+    ):
+        raise ValueError(
+            "warm_start_near_duplicate_distance must be a finite non-negative number."
+        )
     warm_start_context = (
         autopilot_meta.retrieve_warm_start_context(
-            meta_features, task, max_distance=warm_start_max_distance
+            meta_features,
+            task,
+            max_distance=warm_start_max_distance,
+            near_duplicate_distance=warm_start_near_duplicate_distance,
         )
         if warm_start else {
             "candidate_count": 0,
+            "reference_count": 0,
             "candidate_datasets": [],
             "retrieved_datasets": [],
             "too_far_datasets": [],
+            "near_duplicate_datasets": [],
             "skip_reason": "",
             "status": "disabled",
             "max_distance": warm_start_max_distance,
+            "near_duplicate_distance": warm_start_near_duplicate_distance,
         }
     )
     retrieved_datasets = warm_start_context["retrieved_datasets"]
@@ -222,6 +238,7 @@ def search_models(
             meta_features,
             task,
             max_distance=warm_start_max_distance,
+            near_duplicate_distance=warm_start_near_duplicate_distance,
             retrieval_context=warm_start_context,
         )
         if warm_start else []
@@ -366,7 +383,10 @@ def search_models(
         ) or "none"
         board.tuning_summary += (
             f"\nWarm-start status: {warm_start_context['status']} "
-            f"(max distance {warm_start_context['max_distance']:g})"
+            f"(max distance {warm_start_context['max_distance']:g}, "
+            f"near-duplicate distance "
+            f"{warm_start_context['near_duplicate_distance']:g}; "
+            f"{warm_start_context['reference_count']} distinct references)"
             f"{': ' + warm_start_context['skip_reason'] if warm_start_context['skip_reason'] else ''}.\n"
             f"Warm-start candidates: {candidates_text}.\n"
             f"Warm-start suggestions: {used_text}."
