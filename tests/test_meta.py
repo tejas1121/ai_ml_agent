@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from contextlib import closing
 from types import SimpleNamespace
@@ -46,6 +47,15 @@ def _metadata(dataset_hash: str, task_type: str = "binary") -> dict:
     result = meta.compute_meta_features(X, y, task_type)
     result["dataset_hash"] = dataset_hash
     return result
+
+
+def _custom_metadata(dataset_hash: str, features: list[float]) -> dict:
+    return {
+        "features": features,
+        "task_type": "binary",
+        "n_classes": 2,
+        "dataset_hash": dataset_hash,
+    }
 
 
 def test_meta_features_reuse_profiler_and_run_only_on_training_rows(tmp_path, monkeypatch):
@@ -97,7 +107,7 @@ def test_autopilot_memory_round_trip_and_leave_one_dataset_out(tmp_path):
     database = tmp_path / "autopilot_memory.db"
     current = _metadata("current")
     same = _metadata("current")
-    neighbor = _metadata("neighbor")
+    neighbors = [_metadata(f"neighbor-{index}") for index in range(3)]
     other_task = _metadata("other-task", "multiclass")
     records = [{
         "model_family": "logistic_regression",
@@ -106,7 +116,8 @@ def test_autopilot_memory_round_trip_and_leave_one_dataset_out(tmp_path):
     }]
     meta.save_autopilot_run(current, records, database)
     meta.save_autopilot_run(same, records, database)
-    meta.save_autopilot_run(neighbor, records, database)
+    for neighbor in neighbors:
+        meta.save_autopilot_run(neighbor, records, database)
     meta.save_autopilot_run(other_task, records, database)
 
     with closing(sqlite3.connect(database)) as connection:
@@ -118,7 +129,7 @@ def test_autopilot_memory_round_trip_and_leave_one_dataset_out(tmp_path):
             JOIN autopilot_model_results AS results USING (run_id)
             """
         ).fetchall()
-    assert len(rows) == 4
+    assert len(rows) == 6
     expected_record = (
         "binary",
         2,
@@ -130,12 +141,120 @@ def test_autopilot_memory_round_trip_and_leave_one_dataset_out(tmp_path):
     assert any(row[1:3] == ("multiclass", 3) for row in rows)
 
     nearest = meta.retrieve_nearest_datasets(current, "binary", k=3, db_path=database)
-    assert [item["dataset_hash"] for item in nearest] == ["neighbor"]
-    assert nearest[0]["distance"] == 0
+    assert [item["dataset_hash"] for item in nearest] == [
+        "neighbor-0", "neighbor-1", "neighbor-2"
+    ]
+    assert all(item["distance"] == 0 for item in nearest)
     suggestions = meta.suggest_warm_start(current, "binary", k=3, db_path=database)
     assert suggestions[0]["model_family"] == "logistic_regression"
     assert suggestions[0]["parameters"] == records[0]["best_parameters"]
-    assert suggestions[0]["source_dataset_hash"] == "neighbor"
+    assert suggestions[0]["source_dataset_hash"] == "neighbor-0"
+
+
+def test_warm_start_skips_and_reports_when_fewer_than_three_prior_datasets(
+    tmp_path, monkeypatch
+):
+    database = tmp_path / "autopilot_memory.db"
+    monkeypatch.setattr(automl.autopilot_meta, "DEFAULT_MEMORY_DB", database)
+    frame = _table()
+    prepared = automl.prepare_table(frame, "target")
+    train, _ = automl.holdout_split(prepared, seed=0)
+    report = inspect_dataset(train, target="target", task="binary")
+    X_train, y_train, _ = split_xy(train, report)
+    current = meta.compute_meta_features(X_train, y_train, "binary")
+    for index in range(2):
+        memory_metadata = dict(current, dataset_hash=f"neighbor-{index}")
+        meta.save_autopilot_run(
+            memory_metadata,
+            [{"model_family": "logistic_regression", "cv_score": 0.9,
+              "best_parameters": {"C": 1.0, "class_weight": None}}],
+            database,
+        )
+
+    context = meta.retrieve_warm_start_context(current, "binary", db_path=database)
+    assert context["status"] == "skipped"
+    assert context["candidate_count"] == 2
+    assert context["retrieved_datasets"] == []
+    assert "found 2" in context["skip_reason"]
+    assert [candidate["status"] for candidate in context["candidate_datasets"]] == [
+        "skipped_insufficient_memory", "skipped_insufficient_memory"
+    ]
+    result = automl.run_automl(
+        frame,
+        target="target",
+        zoo=_zoo(),
+        folds=3,
+        max_trials=0,
+        ensemble=False,
+        warm_start=True,
+    )
+    assert result.details["warm_start"]["status"] == "skipped"
+    assert result.details["warm_start"]["candidate_count"] == 2
+    assert result.details["warm_start"]["suggestions"] == []
+    assert "found 2" in result.details["warm_start"]["skip_reason"]
+    assert "Need at least 3 previous same-task datasets" in result.leaderboard.to_text()
+
+
+def test_warm_start_ignores_and_reports_neighbors_beyond_threshold(tmp_path):
+    database = tmp_path / "autopilot_memory.db"
+    features = [100.0, 8.0, 4.0, 4.0, 0.1, 0.4, 1.0, 3.0]
+    current = _custom_metadata("current", features)
+    candidate_features = {
+        "close": features,
+        "far-a": [100.0, 8.0, 4.0, 4.0, 0.8, 0.4, 1.0, 3.0],
+        "far-b": [100.0, 8.0, 4.0, 4.0, 0.9, 0.4, 1.0, 3.0],
+    }
+    for dataset_hash, candidate in candidate_features.items():
+        meta.save_autopilot_run(
+            _custom_metadata(dataset_hash, candidate),
+            [{"model_family": "logistic_regression", "cv_score": 0.9,
+              "best_parameters": {"C": 1.0, "class_weight": None}}],
+            database,
+        )
+
+    context = meta.retrieve_warm_start_context(
+        current, "binary", max_distance=0.1, db_path=database
+    )
+    assert context["status"] == "ready"
+    assert [item["dataset_hash"] for item in context["retrieved_datasets"]] == ["close"]
+    assert {item["dataset_hash"] for item in context["too_far_datasets"]} == {
+        "far-a", "far-b"
+    }
+    assert len(context["candidate_datasets"]) == 3
+    assert all(math.isfinite(item["distance"]) for item in context["candidate_datasets"])
+    assert all(item["status"] == "too_far" for item in context["too_far_datasets"])
+    suggestions = meta.suggest_warm_start(
+        current,
+        "binary",
+        db_path=database,
+        max_distance=0.1,
+        retrieval_context=context,
+    )
+    assert [item["source_dataset_hash"] for item in suggestions] == ["close"]
+
+
+def test_distances_are_finite_and_bounded_with_small_pools(tmp_path):
+    target_features = [1_000_000.0, 100.0, 4.0, 8.0, 0.1, 0.4, 1.0, 3.0]
+    neighbor_features = [
+        [1_000.0, 20.0, 4.0, 8.0, 0.1, 0.4, 1.0, 3.0],
+        [1_100.0, 21.0, 4.0, 8.0, 0.1, 0.4, 1.0, 3.0],
+    ]
+    for pool_size in (1, 2):
+        database = tmp_path / f"pool-{pool_size}.db"
+        current = _custom_metadata("current", target_features)
+        for index in range(pool_size):
+            meta.save_autopilot_run(
+                _custom_metadata(f"neighbor-{index}", neighbor_features[index]),
+                [{"model_family": "logistic_regression", "cv_score": 0.9,
+                  "best_parameters": {}}],
+                database,
+            )
+        context = meta.retrieve_warm_start_context(
+            current, "binary", db_path=database
+        )
+        distances = [item["distance"] for item in context["candidate_datasets"]]
+        assert context["status"] == "skipped"
+        assert all(math.isfinite(distance) and distance < 10 for distance in distances)
 
 
 def test_autopilot_store_refuses_stage_one_database():
@@ -194,8 +313,121 @@ def test_cli_exposes_opt_in_warm_start_flag(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cli, "load_table", lambda _path: _table())
     monkeypatch.setattr(cli, "run_automl", fake_run_automl)
-    assert cli.main(["input.csv", "--warm-start", "--out", str(tmp_path / "out")]) == 0
+    assert cli.main([
+        "input.csv", "--warm-start", "--warm-start-max-distance", "6.5",
+        "--out", str(tmp_path / "out"),
+    ]) == 0
     assert observed["warm_start"] is True
+    assert observed["warm_start_max_distance"] == 6.5
+
+
+def test_warm_start_does_not_change_cv_top_three_tuned_models(tmp_path, monkeypatch):
+    database = tmp_path / "autopilot_memory.db"
+    monkeypatch.setattr(automl.autopilot_meta, "DEFAULT_MEMORY_DB", database)
+    frame = _table()
+    prepared = automl.prepare_table(frame, "target")
+    train, _ = automl.holdout_split(prepared, seed=7)
+    report = inspect_dataset(train, target="target", task="binary")
+    X_train, y_train, _ = split_xy(train, report)
+    metadata = meta.compute_meta_features(X_train, y_train, "binary")
+    seed_records = [
+        {
+            "model_family": "extra_trees",
+            "cv_score": 0.99,
+            "best_parameters": {
+                "n_estimators": 100,
+                "min_samples_leaf": 1,
+                "max_features": "sqrt",
+                "class_weight": None,
+            },
+        },
+        {
+            "model_family": "logistic_regression",
+            "cv_score": 0.98,
+            "best_parameters": {"C": 1.0, "class_weight": None},
+        },
+        {
+            "model_family": "random_forest",
+            "cv_score": 0.97,
+            "best_parameters": {
+                "n_estimators": 100,
+                "min_samples_leaf": 1,
+                "max_features": "sqrt",
+                "class_weight": None,
+            },
+        },
+        {
+            "model_family": "catboost",
+            "cv_score": 0.96,
+            "best_parameters": {
+                "learning_rate": 0.1,
+                "iterations": 100,
+                "depth": 4,
+                "l2_leaf_reg": 3.0,
+            },
+        },
+    ]
+    for index in range(3):
+        memory_metadata = dict(metadata, dataset_hash=f"previous-{index}")
+        meta.save_autopilot_run(memory_metadata, seed_records)
+
+    scores = {
+        "gradient_boosting": 0.9,
+        "catboost": 0.8,
+        "lightgbm": 0.7,
+        "xgboost": 0.6,
+        "random_forest": 0.5,
+        "extra_trees": 0.4,
+        "logistic_regression": 0.3,
+    }
+    evaluated = []
+    tuned_sets = []
+    search_results = []
+
+    def fake_cv(model, data, before_fold=None):
+        evaluated.append(model.name)
+        value = scores[model.name]
+        return automl.CVResult(model, [value], [0.5], [], 0.01)
+
+    def fake_tune(defaults, _data, _max_trials, _time_budget, _seed, warm_start_parameters=None):
+        tuned_sets.append({
+            "models": [result.model.name for result in defaults],
+            "warm_parameters": warm_start_parameters or {},
+        })
+        return []
+
+    monkeypatch.setattr(automl, "cross_validate_model", fake_cv)
+    monkeypatch.setattr(automl, "tune_models", fake_tune)
+    zoo = automl.model_zoo("binary", seed=7, n_rows=len(X_train))
+
+    for enabled in (False, True):
+        search_results.append(
+            automl.search_models(
+                train,
+                "target",
+                "binary",
+                seed=7,
+                folds=3,
+                max_trials=1,
+                tune_top=3,
+                ensemble=False,
+                zoo=zoo,
+                warm_start=enabled,
+            )
+        )
+
+    assert tuned_sets[0]["models"] == tuned_sets[1]["models"] == [
+        "gradient_boosting", "catboost", "lightgbm"
+    ]
+    assert tuned_sets[0]["warm_parameters"] == {}
+    assert set(tuned_sets[1]["warm_parameters"]) == {"catboost"}
+    assert evaluated[:7] == [model.name for model in zoo]
+    assert evaluated[7:10] == [
+        "extra_trees", "logistic_regression", "random_forest"
+    ]
+    assert [row.model for row in search_results[0].leaderboard.rows] == [
+        row.model for row in search_results[1].leaderboard.rows
+    ]
 
 
 def test_warm_start_suggestion_is_an_early_optuna_trial(tmp_path, monkeypatch):
@@ -207,19 +439,14 @@ def test_warm_start_suggestion_is_an_early_optuna_trial(tmp_path, monkeypatch):
     report = inspect_dataset(train, target="target", task="binary")
     X_train, y_train, _ = split_xy(train, report)
     previous = meta.compute_meta_features(X_train, y_train, "binary")
-    previous["dataset_hash"] = "previous-dataset"
-    warm_parameters = {
-        "n_estimators": 100,
-        "min_samples_leaf": 1,
-        "max_features": "sqrt",
-        "class_weight": None,
-    }
-    meta.save_autopilot_run(
-        previous,
-        [{"model_family": "extra_trees", "cv_score": 0.9,
-          "best_parameters": warm_parameters}],
-        database,
-    )
+    warm_parameters = {"C": 1.5, "class_weight": "balanced"}
+    for index in range(3):
+        meta.save_autopilot_run(
+            dict(previous, dataset_hash=f"previous-dataset-{index}"),
+            [{"model_family": "logistic_regression", "cv_score": 0.9,
+              "best_parameters": warm_parameters}],
+            database,
+        )
     evaluated = []
     original = automl.cross_validate_model
 
@@ -239,19 +466,16 @@ def test_warm_start_suggestion_is_an_early_optuna_trial(tmp_path, monkeypatch):
         ensemble=False,
         warm_start=True,
     )
-    assert evaluated[0] == "extra_trees"
-    assert result.search.tuning[0].model == "extra_trees"
+    assert evaluated[0] == "logistic_regression"
+    assert result.search.tuning[0].model == "logistic_regression"
     warm_trials = result.search.tuning[0].warm_start_trials
     assert len(warm_trials) == 1
     assert warm_trials[0]["parameters"] == warm_parameters
-    assert (
-        result.details["warm_start"]["retrieved_datasets"][0]["dataset_hash"]
-        == "previous-dataset"
-    )
+    assert len(result.details["warm_start"]["retrieved_datasets"]) == 3
     suggestion = result.details["warm_start"]["suggestions"][0]
-    assert suggestion["model_family"] == "extra_trees"
+    assert suggestion["model_family"] == "logistic_regression"
     assert suggestion["enqueued"] and suggestion["used"]
-    assert "previous-dat" in result.leaderboard.to_text()
+    assert "previous-dataset-" in result.leaderboard.to_text()
     assert result.details["tuning"][0]["warm_start_trials"] == warm_trials
     result.save(tmp_path / "output")
     saved_details = json.loads((tmp_path / "output" / "run.json").read_text(encoding="utf-8"))

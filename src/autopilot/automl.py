@@ -92,6 +92,7 @@ class SearchResult:
     memory_models: list[dict[str, Any]]
     retrieved_datasets: list[dict[str, Any]]
     warm_start_suggestions: list[dict[str, Any]]
+    warm_start_context: dict[str, Any]
 
 
 @dataclass
@@ -189,6 +190,7 @@ def search_models(
     zoo: list[ZooModel] | None = None,
     progress: Callable[[str], None] = lambda message: None,
     warm_start: bool = False,
+    warm_start_max_distance: float = autopilot_meta.DEFAULT_MAX_DISTANCE,
 ) -> SearchResult:
     """Choose a model using training rows only."""
     report = inspect_dataset(train, target=target, task=task,
@@ -198,21 +200,40 @@ def search_models(
     metric, _ = TASK_METRICS[task]
     board = Leaderboard(task)
     meta_features = autopilot_meta.compute_meta_features(X, y, task)
-    retrieved_datasets = (
-        autopilot_meta.retrieve_nearest_datasets(meta_features, task)
-        if warm_start else []
+    if not math.isfinite(warm_start_max_distance) or warm_start_max_distance < 0:
+        raise ValueError("warm_start_max_distance must be a finite non-negative number.")
+    warm_start_context = (
+        autopilot_meta.retrieve_warm_start_context(
+            meta_features, task, max_distance=warm_start_max_distance
+        )
+        if warm_start else {
+            "candidate_count": 0,
+            "candidate_datasets": [],
+            "retrieved_datasets": [],
+            "too_far_datasets": [],
+            "skip_reason": "",
+            "status": "disabled",
+            "max_distance": warm_start_max_distance,
+        }
     )
+    retrieved_datasets = warm_start_context["retrieved_datasets"]
     suggestions = (
-        autopilot_meta.suggest_warm_start(meta_features, task)
+        autopilot_meta.suggest_warm_start(
+            meta_features,
+            task,
+            max_distance=warm_start_max_distance,
+            retrieval_context=warm_start_context,
+        )
         if warm_start else []
     )
-    zoo_models = list(zoo if zoo is not None else model_zoo(task, seed, len(X)))
+    original_zoo = list(zoo if zoo is not None else model_zoo(task, seed, len(X)))
+    zoo_models = list(original_zoo)
     suggested_order = [
         suggestion["model_family"] for suggestion in suggestions
         if suggestion["model_family"] in {model.name for model in zoo_models}
     ]
     order = {family: position for position, family in enumerate(suggested_order)}
-    original_order = {model.name: position for position, model in enumerate(zoo_models)}
+    original_order = {model.name: position for position, model in enumerate(original_zoo)}
     zoo_models.sort(
         key=lambda model: (order.get(model.name, len(order)), original_order[model.name])
     )
@@ -242,14 +263,23 @@ def search_models(
         ]
 
     defaults: dict[str, CVResult] = {}
+    failures: dict[str, LeaderboardRow] = {}
     for model in zoo_models:
         try:
             defaults[model.name] = cross_validate_model(model, data)
             progress(f"{model.name}: CV {metric.name} {defaults[model.name].mean:.4f}")
         except Exception as error:  # noqa: BLE001 - one broken model must not end the run
             message = f"{type(error).__name__}: {error}".splitlines()[0]
-            board.rows.append(LeaderboardRow(model.name, status="failed", error=message))
+            failures[model.name] = LeaderboardRow(model.name, status="failed", error=message)
             progress(f"{model.name}: FAILED ({message})")
+    defaults = {
+        model.name: defaults[model.name]
+        for model in original_zoo
+        if model.name in defaults
+    }
+    board.rows.extend(
+        failures[model.name] for model in original_zoo if model.name in failures
+    )
     if not defaults:
         raise RuntimeError("Every model failed:\n" + board.to_text())
 
@@ -258,14 +288,7 @@ def search_models(
 
     tuning: list[TuningResult] = []
     if max_trials > 0:
-        ranked_defaults = ranked(defaults.values())
-        suggested_defaults = [
-            defaults[family] for family in suggested_order if family in defaults
-        ]
-        top = (suggested_defaults[:tune_top] + [
-            result for result in ranked_defaults
-            if result.model.name not in {item.model.name for item in suggested_defaults}
-        ][:max(0, tune_top - len(suggested_defaults))])
+        top = ranked(defaults.values())[:tune_top]
         progress(f"Tuning {', '.join(r.model.name for r in top)}")
         tuning = tune_models(
             top, data, max_trials, time_budget, seed,
@@ -332,16 +355,20 @@ def search_models(
     next(r for r in board.rows if r.model == chosen_cv.model.name).selected = True
     board.tuning_summary = tuning_summary(tuning, max_trials, time_budget) + "\n" + note
     if warm_start:
-        retrieved_text = ", ".join(
-            f"{item['dataset_hash'][:12]} (distance {item['distance']:.4f})"
-            for item in retrieved_datasets
+        candidates_text = ", ".join(
+            f"{item['dataset_hash']} (distance {item['distance']:.4f}, {item['status']})"
+            for item in warm_start_context["candidate_datasets"]
         ) or "none"
         used_text = ", ".join(
-            f"{item['model_family']} ({'used' if item['used'] else 'not used'})"
+            f"{item['model_family']} "
+            f"({'used' if item['used'] else 'not used' + (': ' + item['skip_reason'] if item['skip_reason'] else '')})"
             for item in suggestions
         ) or "none"
         board.tuning_summary += (
-            f"\nWarm-start retrieval: {retrieved_text}.\n"
+            f"\nWarm-start status: {warm_start_context['status']} "
+            f"(max distance {warm_start_context['max_distance']:g})"
+            f"{': ' + warm_start_context['skip_reason'] if warm_start_context['skip_reason'] else ''}.\n"
+            f"Warm-start candidates: {candidates_text}.\n"
             f"Warm-start suggestions: {used_text}."
         )
     return SearchResult(
@@ -358,6 +385,7 @@ def search_models(
         memory_models,
         retrieved_datasets,
         suggestions,
+        warm_start_context,
     )
 
 
@@ -434,7 +462,7 @@ def run_automl(
         "autopilot_memory_run_id": memory_run_id,
         "warm_start": {
             "enabled": bool(search_options.get("warm_start", False)),
-            "retrieved_datasets": search.retrieved_datasets,
+            **search.warm_start_context,
             "suggestions": search.warm_start_suggestions,
         },
         "reproducible_from_seed": all(t.stopped_by == TRIAL_LIMIT for t in search.tuning),

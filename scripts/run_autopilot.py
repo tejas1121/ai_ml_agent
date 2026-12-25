@@ -15,6 +15,7 @@ Output goes to results/demo/<file name>/ and replaces an earlier run of the same
 from __future__ import annotations
 
 import argparse
+import math
 import re
 import sys
 from pathlib import Path
@@ -29,8 +30,8 @@ from src.autopilot import load_table, run_automl  # noqa: E402
 
 def _not_negative(text: str) -> float:
     value = float(text)
-    if value < 0:
-        raise argparse.ArgumentTypeError("must be 0 or more")
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError("must be finite and 0 or more")
     return value
 
 
@@ -51,6 +52,12 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="use similar prior AutoPilot runs to order models and seed tuning",
     )
+    parser.add_argument(
+        "--warm-start-max-distance",
+        type=_not_negative,
+        default=10.0,
+        help="maximum z-scored distance for warm-start datasets (default 10)",
+    )
     parser.add_argument("--drop", nargs="*", default=[], help="columns to exclude")
     parser.add_argument("--keep", nargs="*", default=[], help="columns to keep even if flagged")
     parser.add_argument("--out", type=Path, help="output folder")
@@ -65,6 +72,7 @@ def main(argv: list[str] | None = None) -> int:
         max_trials=args.max_trials, time_budget=args.time_budget or None,
         ensemble=not args.no_ensemble, drop_columns=args.drop, keep_columns=args.keep,
         warm_start=args.warm_start,
+        warm_start_max_distance=args.warm_start_max_distance,
         progress=lambda message: print(message, flush=True),
     )
     for warning in result.details["warnings"]:

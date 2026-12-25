@@ -10,6 +10,7 @@ from collections import defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+from statistics import median
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -21,6 +22,8 @@ from src.profiler import profile_dataset
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MEMORY_DB = PROJECT_ROOT / "results" / "demo" / "autopilot_memory.db"
 PROFILE_FEATURE_COUNT = 8
+MIN_REFERENCE_DATASETS = 3
+DEFAULT_MAX_DISTANCE = 10.0
 TASK_TYPES = {"binary", "multiclass", "regression"}
 
 
@@ -185,21 +188,46 @@ def save_autopilot_run(
     return run_id
 
 
-def retrieve_nearest_datasets(
+def _distance_vector(values: Sequence[float]) -> list[float]:
+    vector = [float(value) for value in values]
+    if len(vector) != PROFILE_FEATURE_COUNT + 1 or not all(
+        math.isfinite(value) for value in vector
+    ):
+        raise ValueError("Distance vectors must contain nine finite values.")
+    if vector[0] < 0 or vector[1] < 0:
+        raise ValueError("Row and column counts must be non-negative.")
+    vector[0] = math.log1p(vector[0])
+    vector[1] = math.log1p(vector[1])
+    return vector
+
+
+def retrieve_warm_start_context(
     metadata: Mapping[str, Any],
     task_type: str,
     k: int = 3,
+    max_distance: float = DEFAULT_MAX_DISTANCE,
     db_path: str | Path | None = None,
-) -> list[dict[str, Any]]:
-    """Return nearest same-task datasets, excluding this training-data hash."""
+) -> dict[str, Any]:
+    """Rank same-task datasets and explain which can safely warm-start this run."""
     if k < 0:
         raise ValueError("k must be non-negative.")
+    if not math.isfinite(max_distance) or max_distance < 0:
+        raise ValueError("max_distance must be a finite non-negative number.")
     target_features, target_classes = _validate_metadata(metadata, task_type)
-    if k == 0:
-        return []
+    target_vector = _distance_vector([*target_features, float(target_classes)])
+    empty_context: dict[str, Any] = {
+        "candidate_count": 0,
+        "candidate_datasets": [],
+        "retrieved_datasets": [],
+        "too_far_datasets": [],
+        "skip_reason": "",
+        "status": "skipped",
+        "max_distance": float(max_distance),
+    }
     database = _database_path(db_path).resolve()
     if not database.is_file():
-        return []
+        empty_context["skip_reason"] = "AutoPilot memory database has no prior runs."
+        return empty_context
 
     with closing(
         sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)
@@ -227,14 +255,18 @@ def retrieve_nearest_datasets(
     for dataset_hash, features_json in rows:
         if dataset_hash == current_hash:
             continue
-        vector = [float(value) for value in json.loads(features_json)]
-        if len(vector) != PROFILE_FEATURE_COUNT + 1 or not all(
-            math.isfinite(value) for value in vector
-        ):
-            raise ValueError(f"Stored meta-features for {dataset_hash!r} are invalid.")
+        try:
+            vector = _distance_vector(json.loads(features_json))
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                f"Stored meta-features for {dataset_hash!r} are invalid."
+            ) from error
         vectors_by_dataset[str(dataset_hash)].append(vector)
     if not vectors_by_dataset:
-        return []
+        empty_context["skip_reason"] = (
+            "Need at least 3 previous same-task datasets; found 0."
+        )
+        return empty_context
 
     dataset_vectors = {
         dataset_hash: [
@@ -244,34 +276,90 @@ def retrieve_nearest_datasets(
         for dataset_hash, vectors in vectors_by_dataset.items()
     }
     all_vectors = list(dataset_vectors.values())
-    means = [
-        sum(vector[index] for vector in all_vectors) / len(all_vectors)
-        for index in range(PROFILE_FEATURE_COUNT + 1)
-    ]
-    deviations = [
-        math.sqrt(
-            sum((vector[index] - means[index]) ** 2 for vector in all_vectors)
-            / len(all_vectors)
+    scales: list[float] = []
+    for index in range(PROFILE_FEATURE_COUNT + 1):
+        values = [vector[index] for vector in all_vectors]
+        mean = sum(values) / len(values)
+        deviation = math.hypot(*(value - mean for value in values)) / math.sqrt(len(values))
+        fallback = max(
+            0.1 * max(median(abs(value) for value in values), abs(target_vector[index]), 1.0),
+            0.1,
         )
-        for index in range(PROFILE_FEATURE_COUNT + 1)
-    ]
-    deviations = [value if value else 1.0 for value in deviations]
+        scales.append(
+            deviation
+            if (
+                len(all_vectors) >= MIN_REFERENCE_DATASETS
+                and deviation > max(1e-8, fallback * 1e-6)
+            )
+            else fallback
+        )
 
-    target_vector = [*target_features, float(target_classes)]
     distances = {
-        dataset_hash: math.sqrt(
-            sum(
-                ((vector[index] - target_vector[index]) / deviations[index]) ** 2
+        dataset_hash: math.hypot(
+            *(
+                (vector[index] - target_vector[index]) / scales[index]
                 for index in range(PROFILE_FEATURE_COUNT + 1)
             )
         )
         for dataset_hash, vector in dataset_vectors.items()
     }
-    nearest = sorted(distances, key=lambda dataset: (distances[dataset], dataset))[:k]
-    return [
-        {"dataset_hash": dataset_hash, "distance": distances[dataset_hash]}
-        for dataset_hash in nearest
+    ordered = sorted(distances, key=lambda dataset: (distances[dataset], dataset))
+    enough_references = len(dataset_vectors) >= MIN_REFERENCE_DATASETS
+    within_threshold = [
+        dataset_hash for dataset_hash in ordered
+        if distances[dataset_hash] <= max_distance
     ]
+    retrieved = within_threshold[:k] if enough_references else []
+    retrieved_set = set(retrieved)
+    candidates = []
+    for dataset_hash in ordered:
+        distance = distances[dataset_hash]
+        if distance > max_distance:
+            status = "too_far"
+        elif not enough_references:
+            status = "skipped_insufficient_memory"
+        elif dataset_hash in retrieved_set:
+            status = "retrieved"
+        else:
+            status = "within_threshold_not_selected"
+        candidates.append(
+            {"dataset_hash": dataset_hash, "distance": distance, "status": status}
+        )
+
+    skip_reason = ""
+    if k == 0:
+        skip_reason = "Neighbor limit is zero."
+    elif not enough_references:
+        skip_reason = (
+            f"Need at least {MIN_REFERENCE_DATASETS} previous same-task datasets; "
+            f"found {len(dataset_vectors)}."
+        )
+    elif not retrieved:
+        skip_reason = f"No same-task dataset was within distance {max_distance:g}."
+    return {
+        "candidate_count": len(dataset_vectors),
+        "candidate_datasets": candidates,
+        "retrieved_datasets": [item for item in candidates if item["status"] == "retrieved"],
+        "too_far_datasets": [item for item in candidates if item["status"] == "too_far"],
+        "skip_reason": skip_reason,
+        "status": "ready" if not skip_reason else "skipped",
+        "max_distance": float(max_distance),
+    }
+
+
+def retrieve_nearest_datasets(
+    metadata: Mapping[str, Any],
+    task_type: str,
+    k: int = 3,
+    db_path: str | Path | None = None,
+    *,
+    max_distance: float = DEFAULT_MAX_DISTANCE,
+) -> list[dict[str, Any]]:
+    """Return eligible nearest same-task datasets, excluding this training-data hash."""
+    context = retrieve_warm_start_context(
+        metadata, task_type, k, max_distance, db_path
+    )
+    return context["retrieved_datasets"]
 
 
 def suggest_warm_start(
@@ -279,9 +367,16 @@ def suggest_warm_start(
     task_type: str,
     k: int = 3,
     db_path: str | Path | None = None,
+    *,
+    max_distance: float = DEFAULT_MAX_DISTANCE,
+    retrieval_context: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Rank model families from the k nearest same-task datasets and return parameters."""
-    neighbors = retrieve_nearest_datasets(metadata, task_type, k, db_path)
+    _validate_metadata(metadata, task_type)
+    context = retrieval_context or retrieve_warm_start_context(
+        metadata, task_type, k, max_distance, db_path
+    )
+    neighbors = context["retrieved_datasets"]
     if not neighbors:
         return []
     database = _database_path(db_path).resolve()

@@ -151,6 +151,12 @@ memory database and results are not used or modified. Warm-start retrieval is
 off by default. Retrieved dataset hashes, distances, and suggestion usage are
 reported in the leaderboard and `run.json`.
 
+Warm start requires at least three prior same-task datasets (excluding the
+current training data). Dataset row and column counts are log-transformed for
+similarity; datasets beyond `--warm-start-max-distance` (default `10`) are
+reported but not used. When memory is too small, the report includes the
+available candidates and explains why warm start was skipped.
+
 | task | selection metric | also reported |
 | --- | --- | --- |
 | binary | ROC-AUC | balanced accuracy |
