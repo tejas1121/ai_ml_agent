@@ -674,11 +674,19 @@ def test_cli_explanations_are_on_by_default_and_can_be_disabled(monkeypatch, tmp
         "run_automl",
         lambda *args, **kwargs: (observed.append(kwargs), FakeResult())[1],
     )
-    assert cli.main(["data.csv", "--out", str(tmp_path / "default")]) == 0
+    assert cli.main(
+        ["data.csv", "--no-report", "--out", str(tmp_path / "default")]
+    ) == 0
     assert observed[-1]["explain"] is True
     assert observed[-1]["explain_time_budget"] == 120
 
     assert cli.main(
-        ["data.csv", "--no-explain", "--out", str(tmp_path / "disabled")]
+        [
+            "data.csv",
+            "--no-explain",
+            "--no-report",
+            "--out",
+            str(tmp_path / "disabled"),
+        ]
     ) == 0
     assert observed[-1]["explain"] is False

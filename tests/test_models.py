@@ -373,6 +373,7 @@ def test_command_line(tmp_path, capsys, monkeypatch):
         "run.json",
         "explanations.json",
         "feature_importance.png",
+        "report.html",
     } <= output_files
     details = json.loads((out / "run.json").read_text(encoding="utf-8"))
     assert details["search_options"]["max_trials"] == 2 and details["reproducible_from_seed"]

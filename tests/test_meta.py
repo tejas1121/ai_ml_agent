@@ -405,6 +405,7 @@ def test_cli_exposes_opt_in_warm_start_flag(tmp_path, monkeypatch):
     assert cli.main([
         "input.csv", "--warm-start", "--warm-start-max-distance", "6.5",
         "--warm-start-near-duplicate-distance", "0.025",
+        "--no-report",
         "--out", str(tmp_path / "out"),
     ]) == 0
     assert observed["warm_start"] is True

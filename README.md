@@ -202,6 +202,16 @@ feature-importance/SHAP PNGs. The data-quality report warns, but does not drop,
 datetime columns that are unique per row or at least 98% unique and evenly
 spaced, since they may act like row IDs or leak time order.
 
+Every CLI run also writes a self-contained `report.html` with the selected
+model's test score, data-quality findings and handling, model search,
+explanations, limitations, and reproducibility details. Charts are embedded;
+the file can be opened offline or emailed. Use `--no-report` to skip it.
+`--llm-report` optionally asks the local, cached LLM to rewrite only the
+Summary and Limitations; numeric claims are checked against the saved facts,
+and failures retain the template wording with a note. The HTML escapes
+user-provided names, examples, warnings, and labels. To make a PDF, open the
+HTML and use the browser's print-to-PDF option.
+
 | task | selection metric | also reported |
 | --- | --- | --- |
 | binary | ROC-AUC | balanced accuracy |
@@ -209,9 +219,9 @@ spaced, since they may act like row IDs or leak time order.
 | regression | RMSE | R2 |
 
 `results/demo/<file name>/` receives `pipeline.joblib`, `pipeline.json`,
-`leaderboard.csv`, `leaderboard.txt`, `run.json`, and (when enabled)
-`explanations.json` with available PNGs, replacing an earlier run of the same
-file. `--time-budget` (seconds, default 300) and `--max-trials` (per
+`leaderboard.csv`, `leaderboard.txt`, `run.json`, `report.html` (unless
+`--no-report`), and (when enabled) `explanations.json` with available PNGs,
+replacing an earlier run of the same file. `--time-budget` (seconds, default 300) and `--max-trials` (per
 model, default 30) limit tuning only; the seven default models always run. The
 summary says which limit stopped tuning. For benchmark runs that repeat exactly
 on the same computer and library versions, remove the time limit:

@@ -731,6 +731,7 @@ def run_automl(
         "train_rows": len(train),
         "test_rows": len(test),
         "columns_dropped": {c.name: c.reason for c in search.report.dropped()},
+        "dataset_report": search.report.to_dict(),
         "seed": seed,
         "test_size": test_size,
         "search_options": recorded_search_options,

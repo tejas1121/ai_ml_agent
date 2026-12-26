@@ -26,6 +26,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from scripts.export_pipeline import check_output_path  # noqa: E402
 from src.autopilot import load_table, run_automl  # noqa: E402
+from src.autopilot.report import build_report  # noqa: E402
 
 
 def _not_negative(text: str) -> float:
@@ -119,8 +120,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--drop", nargs="*", default=[], help="columns to exclude")
     parser.add_argument("--keep", nargs="*", default=[], help="columns to keep even if flagged")
+    parser.add_argument(
+        "--no-report",
+        action="store_true",
+        help="skip the self-contained HTML run report",
+    )
+    parser.add_argument(
+        "--llm-report",
+        action="store_true",
+        help="ask the local LLM to rewrite the report summary and limitations",
+    )
     parser.add_argument("--out", type=Path, help="output folder")
     args = parser.parse_args(argv)
+    if args.no_report and args.llm_report:
+        parser.error("--llm-report cannot be used with --no-report")
 
     name = re.sub(r"[^\w.-]+", "_", args.path.stem)
     out = (args.out or PROJECT_ROOT / "results" / "demo" / name).resolve()
@@ -141,6 +154,7 @@ def main(argv: list[str] | None = None) -> int:
         planner_improvement_margin=args.planner_improvement_margin,
         progress=lambda message: print(message, flush=True),
     )
+    result.details["source_file_name"] = args.path.name
     for warning in result.details["warnings"]:
         print(f"  ! {warning}")
     for column, reason in result.details["columns_dropped"].items():
@@ -148,6 +162,9 @@ def main(argv: list[str] | None = None) -> int:
     print("\n" + result.leaderboard.to_text() + "\n")
     for path in result.save(out):
         print(f"Wrote {path}")
+    if not args.no_report:
+        report_path = build_report(out, llm_report=args.llm_report)
+        print(f"Wrote {report_path}")
     return 0
 
 
