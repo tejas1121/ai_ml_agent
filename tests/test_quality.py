@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from sklearn.linear_model import LogisticRegression
 
-from src.autopilot import build_quality_report, inspect_dataset
+from src.autopilot import automl, build_quality_report, inspect_dataset
+from src.autopilot.models import ZooModel
 
 
 def test_missing_duplicates_outliers_constants_and_target_exclusion() -> None:
@@ -245,6 +247,45 @@ def test_unique_and_evenly_spaced_datetime_warnings_do_not_drop_columns() -> Non
     )
     assert report.column("signup_date").action == "use"
     assert report.column("event_date").action == "use"
+
+
+def test_datetime_quality_warning_is_exposed_in_run_warnings(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        automl.autopilot_meta, "DEFAULT_MEMORY_DB", tmp_path / "memory.db"
+    )
+    row_count = 120
+    rng = np.random.default_rng(77)
+    frame = pd.DataFrame(
+        {
+            "signup_date": pd.date_range("2024-01-01", periods=row_count).astype(str),
+            "signal": rng.normal(size=row_count),
+            "target": ["no", "yes"] * (row_count // 2),
+        }
+    )
+
+    result = automl.run_automl(
+        frame,
+        "target",
+        task="binary",
+        zoo=[
+            ZooModel(
+                "logistic_regression",
+                "linear",
+                LogisticRegression(max_iter=500),
+            )
+        ],
+        folds=3,
+        max_trials=0,
+        ensemble=False,
+        explain=False,
+    )
+
+    assert (
+        "Date/datetime column 'signup_date' has a unique value per row and may act "
+        "like a row ID or leak time order."
+    ) in result.details["warnings"]
 
 
 def test_float_classification_labels_are_rendered_as_integers() -> None:

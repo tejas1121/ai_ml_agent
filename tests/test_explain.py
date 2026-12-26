@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import json
+import warnings
 
 import numpy as np
 import pandas as pd
 import pytest
-from sklearn.ensemble import ExtraTreesClassifier, ExtraTreesRegressor
+from sklearn.ensemble import (
+    ExtraTreesClassifier,
+    ExtraTreesRegressor,
+    RandomForestClassifier,
+)
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.pipeline import Pipeline
 
@@ -351,24 +356,27 @@ def test_random_target_gets_reliability_warning_and_real_signal_does_not(tmp_pat
     assert saved_run["explanation"]["reliability_warning"] == warning
     assert saved_explanation["reliability_warning"] == warning
     assert saved_explanation["validation_importance"]["status"] == "completed"
-    assert "Top features (validation importance)" in saved_explanation["summary"]
+    assert (
+        saved_explanation["summary"]
+        == "No feature has a reliable effect on predictions. "
+        "Warning: Model performance is close to chance; feature importances "
+        "likely reflect noise."
+    )
 
     signal_rng = np.random.default_rng(123)
     signal = signal_rng.normal(size=400)
-    signal_probability = 1 / (1 + np.exp(-1.5 * signal))
     signal_frame = pd.DataFrame(
         {
             "signal": signal,
             "noise": signal_rng.normal(size=400),
-            "target": np.where(
-                signal_rng.random(400) < signal_probability, "yes", "no"
-            ),
+            "target": np.where(signal > 0, "yes", "no"),
         }
     )
     signal_result = automl.run_automl(
         signal_frame,
         "target",
         task="binary",
+        keep_columns=["signal"],
         zoo=[
             ZooModel(
                 "extra_trees",
@@ -385,6 +393,12 @@ def test_random_target_gets_reliability_warning_and_real_signal_does_not(tmp_pat
     )
 
     assert "reliability_warning" not in signal_result.details["explanation"]
+    signal_validation = signal_result.details["explanation"]["validation_importance"]
+    assert any(item["reliable"] for item in signal_validation["original_columns"])
+    assert (
+        "Top features (validation importance)"
+        in signal_result.details["explanation"]["summary"]
+    )
 
 
 def test_good_auc_on_imbalanced_data_suppresses_balanced_accuracy_warning():
@@ -503,6 +517,14 @@ def test_validation_importance_is_near_zero_for_random_row_identifier():
     assert validation["status"] == "completed"
     assert validation["folds"] == 3
     assert abs(row_id_importance) < 0.1
+    assert validation["reliable_features"] == 0
+    assert explain._summary(
+        {
+            "method": "TreeExplainer",
+            "overall": {"original_columns": []},
+            "validation_importance": validation,
+        }
+    ) == "No feature has a reliable effect on predictions."
 
 
 def test_validation_importance_timeout_is_reported_without_losing_training_result(
@@ -517,7 +539,9 @@ def test_validation_importance_timeout_is_reported_without_losing_training_resul
         }
     )
 
-    def run_stage(target, _args, _time_budget):
+    def run_stage(target, args, time_budget):
+        assert args
+        assert time_budget is None or time_budget > 0
         if target is explain._explanation_worker:
             return "ok", training
         return "timeout", None
@@ -540,6 +564,48 @@ def test_validation_importance_timeout_is_reported_without_losing_training_resul
     assert result.data["validation_importance"]["status"] == "skipped"
     assert "time budget exhausted" in result.data["validation_importance"]["reason"]
     assert "Validation importance skipped" in result.to_text()
+
+
+def test_validation_importance_does_not_emit_nested_loky_warnings(capfd):
+    frame = table("binary", n=120, seed=32)
+    result = automl.run_automl(
+        frame,
+        "target",
+        task="binary",
+        zoo=[
+            ZooModel(
+                "random_forest",
+                "tree",
+                RandomForestClassifier(n_estimators=8, random_state=3, n_jobs=4),
+            )
+        ],
+        folds=3,
+        max_trials=0,
+        ensemble=False,
+        seed=5,
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        explained = explain.explain_pipeline(
+            result.pipeline,
+            result.search.X,
+            result.search.y,
+            "binary",
+            result.search.target_info["classes"],
+            seed=5,
+            time_budget=60,
+            validation_pipeline=automl.final_pipeline(
+                result.search.report, result.search.chosen
+            ),
+            cv_splits=result.search.cv_splits,
+        )
+    output = capfd.readouterr()
+    loky_message = "Loky-backed parallel loops cannot be called in a multiprocessing"
+
+    assert explained.data["validation_importance"]["status"] == "completed"
+    assert loky_message not in output.out + output.err
+    assert not any(loky_message in str(item.message) for item in caught)
 
 
 def test_cli_explanations_are_on_by_default_and_can_be_disabled(monkeypatch, tmp_path):

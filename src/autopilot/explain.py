@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import multiprocessing
 import time
 from dataclasses import dataclass, field
@@ -369,10 +370,21 @@ def _summary(data: dict[str, Any]) -> str:
     validation = data.get("validation_importance", {})
     validation_entries = validation.get("original_columns", [])
     use_validation = (
-        validation.get("status") == "completed" and bool(validation_entries)
+        validation.get("status") == "completed"
     )
+    reliable_entries = [
+        item
+        for item in validation_entries
+        if item.get("reliable") and item.get("importance", 0.0) > 0
+    ]
+    if use_validation and not reliable_entries:
+        summary = "No feature has a reliable effect on predictions."
+        warning = data.get("reliability_warning")
+        if warning:
+            summary += f" Warning: {warning}"
+        return summary
     entries = (
-        validation_entries[:5]
+        reliable_entries[:5]
         if use_validation
         else data.get("overall", {}).get("original_columns", [])[:5]
     )
@@ -457,7 +469,7 @@ def _validation_importance(
 ) -> dict[str, Any]:
     metric, _ = TASK_METRICS[task]
     rng = np.random.default_rng(seed)
-    drops: dict[str, list[float]] = {str(column): [] for column in X.columns}
+    fold_drops: dict[str, list[float]] = {str(column): [] for column in X.columns}
     completed_folds = 0
 
     def time_expired() -> bool:
@@ -474,7 +486,9 @@ def _validation_importance(
     for train_indices, valid_indices in cv_splits:
         if time_expired():
             return skipped()
-        fitted = clone(pipeline).fit(X.iloc[train_indices], y[train_indices])
+        fold_pipeline = clone(pipeline)
+        _set_n_jobs_one(fold_pipeline)
+        fitted = fold_pipeline.fit(X.iloc[train_indices], y[train_indices])
         if time_expired():
             return skipped()
         valid_X = X.iloc[valid_indices]
@@ -487,35 +501,48 @@ def _validation_importance(
 
         baseline = score(valid_X)
         for column in X.columns:
+            repeat_drops = []
             for _ in range(PERMUTATION_REPEATS):
                 if time_expired():
                     return skipped()
                 permuted = valid_X.copy()
                 permuted[column] = rng.permutation(valid_X[column].to_numpy())
-                drops[str(column)].append(baseline - score(permuted))
+                repeat_drops.append(baseline - score(permuted))
+            fold_drops[str(column)].append(float(np.mean(repeat_drops)))
         completed_folds += 1
 
     entries = []
-    for column, values in drops.items():
+    for column, fold_values in fold_drops.items():
+        fold_count = len(fold_values)
+        mean_importance = float(np.mean(fold_values))
+        std = (
+            float(np.std(fold_values, ddof=1))
+            if fold_count > 1
+            else 0.0
+        )
+        threshold = (
+            2.0 * std / math.sqrt(fold_count)
+            if fold_count > 1
+            else None
+        )
+        reliable = threshold is not None and mean_importance > threshold
         entries.append(
             {
                 "name": column,
-                "importance": float(np.mean(values)),
-                "std": float(np.std(values)),
+                "importance": mean_importance if reliable else 0.0,
+                "std": std,
+                "reliability_threshold": threshold,
+                "reliable": reliable,
                 "share_percent": 0.0,
             }
         )
-    total = sum(max(item["importance"], 0.0) for item in entries)
-    if total <= 0:
-        total = sum(abs(item["importance"]) for item in entries)
+    total = sum(item["importance"] for item in entries)
+    if total:
         for item in entries:
             item["share_percent"] = (
-                100.0 * abs(item["importance"]) / total if total else 0.0
-            )
-    else:
-        for item in entries:
-            item["share_percent"] = (
-                100.0 * max(item["importance"], 0.0) / total
+                100.0 * item["importance"] / total
+                if item["reliable"]
+                else 0.0
             )
     entries.sort(key=lambda item: item["importance"], reverse=True)
     return {
@@ -523,8 +550,33 @@ def _validation_importance(
         "scope": "CV validation folds",
         "metric": metric.name,
         "folds": completed_folds,
+        "reliable_features": sum(item["reliable"] for item in entries),
         "original_columns": entries,
     }
+
+
+def _set_n_jobs_one(estimator: Any, seen: set[int] | None = None) -> None:
+    """Disable nested joblib pools throughout a cloned estimator pipeline."""
+    visited = set() if seen is None else seen
+    identity = id(estimator)
+    if identity in visited:
+        return
+    visited.add(identity)
+    if isinstance(estimator, dict):
+        children = estimator.values()
+    elif isinstance(estimator, (list, tuple, set)):
+        children = estimator
+    else:
+        get_params = getattr(estimator, "get_params", None)
+        if get_params is None:
+            return
+        params = get_params(deep=False)
+        if "n_jobs" in params:
+            estimator.set_params(n_jobs=1)
+            params["n_jobs"] = 1
+        children = params.values()
+    for child in children:
+        _set_n_jobs_one(child, visited)
 
 
 def _apply_reliability(

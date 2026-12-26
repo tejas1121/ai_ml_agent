@@ -666,6 +666,20 @@ def run_automl(
     memory_run_id = autopilot_meta.save_autopilot_run(
         search.meta_features, search.memory_models
     )
+    quality_warnings = (
+        search.report.quality_report.warnings
+        if search.report.quality_report is not None
+        else []
+    )
+    run_warnings = list(
+        dict.fromkeys(
+            [
+                *table.detection.warnings,
+                *search.report.warnings,
+                *quality_warnings,
+            ]
+        )
+    )
     explanation_result = None
     if explain:
         try:
@@ -739,7 +753,7 @@ def run_automl(
         },
         "reproducible_from_seed": all(t.stopped_by == TRIAL_LIMIT for t in search.tuning),
         "ensemble": search.ensemble_note,
-        "warnings": table.detection.warnings + search.report.warnings,
+        "warnings": run_warnings,
         "seconds": round(time.perf_counter() - start, 1),
     }
     if planner_enabled:
