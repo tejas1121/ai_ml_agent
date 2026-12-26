@@ -101,7 +101,13 @@ def build_quality_report(
     task_type: TaskType,
 ) -> QualityReport:
     """Measure missingness, duplicates, feature anomalies, and target balance."""
-    from src.autopilot.inspect import ID_NAME, _snake, infer_columns, parse_numeric
+    from src.autopilot.inspect import (
+        ID_NAME,
+        _snake,
+        infer_columns,
+        parse_datetime,
+        parse_numeric,
+    )
 
     if not isinstance(df, pd.DataFrame):
         raise TypeError("df must be a pandas DataFrame.")
@@ -249,6 +255,30 @@ def build_quality_report(
         )
     if target_skewness is not None and abs(target_skewness) > 2:
         warnings.append(f"The regression target is highly skewed ({target_skewness:.2f}).")
+    for column, info in infos.items():
+        if column == target_col or info.kind != "datetime":
+            continue
+        dates = parse_datetime(df[column], info.dayfirst).dropna()
+        if dates.empty:
+            continue
+        unique_count = dates.nunique()
+        unique_ratio = unique_count / len(dates)
+        if unique_count == len(dates):
+            warnings.append(
+                f"Date/datetime column {column!r} has a unique value per row and "
+                "may act like a row ID or leak time order."
+            )
+            continue
+        if len(dates) < 20 or unique_ratio < 0.98:
+            continue
+        unique_dates = dates.drop_duplicates().sort_values()
+        spacing = unique_dates.diff().dropna().dt.total_seconds()
+        mean_spacing = float(spacing.mean()) if not spacing.empty else 0.0
+        if mean_spacing > 0 and float(spacing.std(ddof=0)) / mean_spacing <= 0.1:
+            warnings.append(
+                f"Date/datetime column {column!r} is near-unique and evenly spaced; "
+                "it may act like a row ID or leak time order."
+            )
 
     return QualityReport(
         missing_percent_by_column=missing_percent_by_column,

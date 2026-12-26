@@ -183,10 +183,20 @@ seconds; 0 means no limit), and `--planner-improvement-margin` (default 0.002).
 
 Explanations are enabled by default in the AutoPilot CLI; use `--no-explain` to
 skip them. Global SHAP explanations and raw-column permutation fallback use
-training rows only, and the fallback is labelled as such. Explanations have a
-120-second wall-time budget by default (`--explain-time-budget 0` removes the
-limit). `run.json` and the leaderboard include the summary; saved runs also
-include `explanations.json` and available feature-importance/SHAP PNGs.
+training rows only, and the fallback is labelled as such. When available,
+permutation importance on the same training-only CV validation folds is also
+reported and used for the top-feature summary. If validation importance runs
+out of the time budget, its skipped status and reason are reported while the
+training explanation is retained. Near-chance performance is called out so
+feature importances are not mistaken for reliable signal; classification uses
+ROC-AUC first (below 0.6) and falls back to balanced accuracy within 0.05 of
+`1 / classes` only when AUC is unavailable; regression uses R² below 0.1.
+Explanations have a 120-second wall-time budget by default
+(`--explain-time-budget 0` removes the limit). `run.json` and the leaderboard
+include the summary; saved runs also include `explanations.json` and available
+feature-importance/SHAP PNGs. The data-quality report warns, but does not drop,
+datetime columns that are unique per row or at least 98% unique and evenly
+spaced, since they may act like row IDs or leak time order.
 
 | task | selection metric | also reported |
 | --- | --- | --- |

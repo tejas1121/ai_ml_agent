@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 from sklearn.ensemble import ExtraTreesClassifier, ExtraTreesRegressor
 from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.pipeline import Pipeline
 
 from src.autopilot import automl, explain
 from src.autopilot.models import ZooModel
@@ -308,6 +309,237 @@ def test_explanation_failure_and_zero_budget_keep_normal_result(monkeypatch):
     )
     assert skipped.data["status"] == "skipped"
     assert "budget is zero" in skipped.data["reason"]
+
+
+def test_random_target_gets_reliability_warning_and_real_signal_does_not(tmp_path):
+    rng = np.random.default_rng(20261226)
+    random_frame = pd.DataFrame(
+        {
+            "x": rng.normal(size=240),
+            "z": rng.normal(size=240),
+            "target": rng.choice(["no", "yes"], size=240),
+        }
+    )
+    random_result = automl.run_automl(
+        random_frame,
+        "target",
+        task="binary",
+        zoo=[
+            ZooModel(
+                "extra_trees",
+                "tree",
+                ExtraTreesClassifier(n_estimators=16, random_state=4),
+            )
+        ],
+        folds=3,
+        max_trials=0,
+        ensemble=False,
+        seed=17,
+        explain=True,
+        explain_time_budget=60,
+    )
+
+    warning = random_result.details["explanation"]["reliability_warning"]
+    assert "close to chance" in warning
+    assert "likely reflect noise" in warning
+    assert warning in random_result.leaderboard.to_text()
+    random_result.save(tmp_path / "random")
+    saved_run = json.loads((tmp_path / "random" / "run.json").read_text())
+    saved_explanation = json.loads(
+        (tmp_path / "random" / "explanations.json").read_text()
+    )
+    assert saved_run["explanation"]["reliability_warning"] == warning
+    assert saved_explanation["reliability_warning"] == warning
+    assert saved_explanation["validation_importance"]["status"] == "completed"
+    assert "Top features (validation importance)" in saved_explanation["summary"]
+
+    signal_rng = np.random.default_rng(123)
+    signal = signal_rng.normal(size=400)
+    signal_probability = 1 / (1 + np.exp(-1.5 * signal))
+    signal_frame = pd.DataFrame(
+        {
+            "signal": signal,
+            "noise": signal_rng.normal(size=400),
+            "target": np.where(
+                signal_rng.random(400) < signal_probability, "yes", "no"
+            ),
+        }
+    )
+    signal_result = automl.run_automl(
+        signal_frame,
+        "target",
+        task="binary",
+        zoo=[
+            ZooModel(
+                "extra_trees",
+                "tree",
+                ExtraTreesClassifier(n_estimators=24, random_state=4),
+            )
+        ],
+        folds=3,
+        max_trials=0,
+        ensemble=False,
+        seed=17,
+        explain=True,
+        explain_time_budget=60,
+    )
+
+    assert "reliability_warning" not in signal_result.details["explanation"]
+
+
+def test_good_auc_on_imbalanced_data_suppresses_balanced_accuracy_warning():
+    from sklearn.metrics import balanced_accuracy_score, roc_auc_score
+
+    labels = np.r_[np.zeros(90, dtype=int), np.ones(10, dtype=int)]
+    positive_scores = np.r_[np.linspace(0.01, 0.08, 90), np.linspace(0.09, 0.2, 10)]
+    probabilities = np.column_stack([1 - positive_scores, positive_scores])
+    auc = roc_auc_score(labels, probabilities[:, 1])
+    balanced_accuracy = balanced_accuracy_score(labels, probabilities.argmax(axis=1))
+    assert auc > 0.9
+    assert balanced_accuracy == pytest.approx(0.5)
+
+    warning = explain._reliability_warning(
+        "binary",
+        {
+            "cv": {"roc_auc": auc, "balanced_accuracy": balanced_accuracy},
+            "test": {"roc_auc": auc, "balanced_accuracy": balanced_accuracy},
+        },
+        class_count=2,
+    )
+
+    assert warning is None
+
+
+def test_multiclass_reliability_uses_weighted_ovr_auc():
+    from sklearn.metrics import roc_auc_score
+
+    labels = np.repeat([0, 1, 2], [70, 20, 10])
+    probabilities = np.zeros((len(labels), 3), dtype=float)
+    probabilities[np.arange(len(labels)), labels] = 0.8
+    probabilities += 0.1
+    probabilities /= probabilities.sum(axis=1, keepdims=True)
+
+    auc = automl._classification_roc_auc("multiclass", labels, probabilities)
+
+    assert auc == pytest.approx(
+        roc_auc_score(labels, probabilities, multi_class="ovr", average="weighted")
+    )
+    assert explain._reliability_warning(
+        "multiclass",
+        {
+            "cv": {"roc_auc": auc, "balanced_accuracy": 0.3},
+            "test": {"roc_auc": auc, "balanced_accuracy": 0.3},
+        },
+        class_count=3,
+    ) is None
+    fallback_warning = explain._reliability_warning(
+        "multiclass",
+        {
+            "cv": {"roc_auc": None, "balanced_accuracy": 0.35},
+            "test": {"roc_auc": None, "balanced_accuracy": 0.35},
+        },
+        class_count=3,
+    )
+    assert fallback_warning is not None
+
+
+def test_regression_reliability_uses_r2_from_cv_or_test():
+    warning = explain._reliability_warning(
+        "regression",
+        {"cv": {"r2": 0.2}, "test": {"r2": 0.09}},
+        class_count=0,
+    )
+    assert warning is not None and "close to chance" in warning
+    assert explain._reliability_warning(
+        "regression",
+        {"cv": {"r2": 0.2}, "test": {"r2": 0.1}},
+        class_count=0,
+    ) is None
+
+
+def test_validation_importance_is_near_zero_for_random_row_identifier():
+    rng = np.random.default_rng(44)
+    rows = 180
+    frame = pd.DataFrame(
+        {
+            "row_id": np.arange(rows),
+            "noise": rng.normal(size=rows),
+            "target": rng.choice(["no", "yes"], size=rows),
+        }
+    )
+    result = automl.run_automl(
+        frame,
+        "target",
+        task="binary",
+        keep_columns=["row_id"],
+        zoo=[
+            ZooModel(
+                "extra_trees",
+                "tree",
+                ExtraTreesClassifier(n_estimators=20, random_state=4),
+            )
+        ],
+        folds=3,
+        max_trials=0,
+        ensemble=False,
+        seed=8,
+    )
+
+    validation = explain._validation_importance(
+        automl.final_pipeline(result.search.report, result.search.chosen),
+        result.search.X,
+        result.search.y,
+        "binary",
+        result.search.cv_splits,
+        seed=8,
+    )
+    row_id_importance = next(
+        item["importance"]
+        for item in validation["original_columns"]
+        if item["name"] == "row_id"
+    )
+
+    assert result.search.report.column("row_id").action == "use"
+    assert validation["status"] == "completed"
+    assert validation["folds"] == 3
+    assert abs(row_id_importance) < 0.1
+
+
+def test_validation_importance_timeout_is_reported_without_losing_training_result(
+    monkeypatch,
+):
+    training = explain.ExplanationResult(
+        {
+            "status": "completed",
+            "summary": "Top features (TreeExplainer): signal (100%).",
+            "overall": {"original_columns": []},
+            "method": "TreeExplainer",
+        }
+    )
+
+    def run_stage(target, _args, _time_budget):
+        if target is explain._explanation_worker:
+            return "ok", training
+        return "timeout", None
+
+    monkeypatch.setattr(explain, "_run_worker", run_stage)
+    result = explain.explain_pipeline(
+        Pipeline([("model", ExtraTreesClassifier(n_estimators=2))]),
+        pd.DataFrame({"signal": [0.0, 1.0]}),
+        np.array([0, 1]),
+        "binary",
+        ["no", "yes"],
+        time_budget=1,
+        validation_pipeline=Pipeline(
+            [("model", ExtraTreesClassifier(n_estimators=2))]
+        ),
+        cv_splits=[],
+    )
+
+    assert result.data["status"] == "completed"
+    assert result.data["validation_importance"]["status"] == "skipped"
+    assert "time budget exhausted" in result.data["validation_importance"]["reason"]
+    assert "Validation importance skipped" in result.to_text()
 
 
 def test_cli_explanations_are_on_by_default_and_can_be_disabled(monkeypatch, tmp_path):

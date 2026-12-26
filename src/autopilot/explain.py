@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from sklearn.base import clone
 from sklearn.ensemble import (
     ExtraTreesClassifier,
     ExtraTreesRegressor,
@@ -365,13 +366,187 @@ def _permutation_explanations(
 
 
 def _summary(data: dict[str, Any]) -> str:
-    entries = data.get("overall", {}).get("original_columns", [])[:5]
-    if not entries:
-        return f"Feature explanations unavailable: {data.get('reason', 'no feature importances')}"
-    top = ", ".join(
-        f"{item['name']} ({item['share_percent']:.0f}%)" for item in entries
+    validation = data.get("validation_importance", {})
+    validation_entries = validation.get("original_columns", [])
+    use_validation = (
+        validation.get("status") == "completed" and bool(validation_entries)
     )
-    return f"Top features: {top}. Method: {data.get('method', 'unknown')}."
+    entries = (
+        validation_entries[:5]
+        if use_validation
+        else data.get("overall", {}).get("original_columns", [])[:5]
+    )
+    if not entries:
+        summary = (
+            "Feature explanations unavailable: "
+            f"{data.get('reason', 'no feature importances')}"
+        )
+    else:
+        top = ", ".join(
+            f"{item['name']} ({item['share_percent']:.0f}%)" for item in entries
+        )
+        scope = (
+            "validation importance"
+            if use_validation
+            else data.get("method", "training importance")
+        )
+        summary = f"Top features ({scope}): {top}."
+
+    warning = data.get("reliability_warning")
+    if warning:
+        summary += f" Warning: {warning}"
+    if validation.get("status") == "skipped":
+        summary += (
+            " Validation importance skipped: "
+            f"{validation.get('reason', 'time budget exhausted')}."
+        )
+    return summary
+
+
+def _reliability_warning(
+    task: str,
+    performance: dict[str, dict[str, float | None]] | None,
+    class_count: int,
+) -> str | None:
+    if performance is None:
+        return None
+    if task == "regression":
+        r2_values = [
+            values["r2"]
+            for values in performance.values()
+            if values.get("r2") is not None
+        ]
+        if any(value < 0.1 for value in r2_values):
+            return (
+                "Model performance is close to chance; feature importances "
+                "likely reflect noise."
+            )
+        return None
+
+    auc_values = [
+        values["roc_auc"]
+        for values in performance.values()
+        if values.get("roc_auc") is not None
+    ]
+    if auc_values:
+        near_chance = any(value < 0.6 for value in auc_values)
+    else:
+        balanced_values = [
+            values["balanced_accuracy"]
+            for values in performance.values()
+            if values.get("balanced_accuracy") is not None
+        ]
+        chance = 1.0 / max(class_count, 1)
+        near_chance = any(value <= chance + 0.05 for value in balanced_values)
+    if near_chance:
+        return (
+            "Model performance is close to chance; feature importances "
+            "likely reflect noise."
+        )
+    return None
+
+
+def _validation_importance(
+    pipeline: Pipeline,
+    X: pd.DataFrame,
+    y: np.ndarray,
+    task: str,
+    cv_splits: list[tuple[np.ndarray, np.ndarray]],
+    seed: int,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    metric, _ = TASK_METRICS[task]
+    rng = np.random.default_rng(seed)
+    drops: dict[str, list[float]] = {str(column): [] for column in X.columns}
+    completed_folds = 0
+
+    def time_expired() -> bool:
+        return deadline is not None and time.monotonic() >= deadline
+
+    def skipped() -> dict[str, Any]:
+        return {
+            "status": "skipped",
+            "scope": "CV validation folds",
+            "reason": "Explanation time budget exhausted during validation importance.",
+            "completed_folds": completed_folds,
+        }
+
+    for train_indices, valid_indices in cv_splits:
+        if time_expired():
+            return skipped()
+        fitted = clone(pipeline).fit(X.iloc[train_indices], y[train_indices])
+        if time_expired():
+            return skipped()
+        valid_X = X.iloc[valid_indices]
+        valid_y = y[valid_indices]
+
+        def score(rows: pd.DataFrame) -> float:
+            predictions = predict_scores(fitted, rows, task)
+            value = metric.score(valid_y, predictions)
+            return value if metric.higher_is_better else -value
+
+        baseline = score(valid_X)
+        for column in X.columns:
+            for _ in range(PERMUTATION_REPEATS):
+                if time_expired():
+                    return skipped()
+                permuted = valid_X.copy()
+                permuted[column] = rng.permutation(valid_X[column].to_numpy())
+                drops[str(column)].append(baseline - score(permuted))
+        completed_folds += 1
+
+    entries = []
+    for column, values in drops.items():
+        entries.append(
+            {
+                "name": column,
+                "importance": float(np.mean(values)),
+                "std": float(np.std(values)),
+                "share_percent": 0.0,
+            }
+        )
+    total = sum(max(item["importance"], 0.0) for item in entries)
+    if total <= 0:
+        total = sum(abs(item["importance"]) for item in entries)
+        for item in entries:
+            item["share_percent"] = (
+                100.0 * abs(item["importance"]) / total if total else 0.0
+            )
+    else:
+        for item in entries:
+            item["share_percent"] = (
+                100.0 * max(item["importance"], 0.0) / total
+            )
+    entries.sort(key=lambda item: item["importance"], reverse=True)
+    return {
+        "status": "completed",
+        "scope": "CV validation folds",
+        "metric": metric.name,
+        "folds": completed_folds,
+        "original_columns": entries,
+    }
+
+
+def _apply_reliability(
+    result: ExplanationResult,
+    task: str,
+    performance: dict[str, dict[str, float | None]] | None,
+    class_count: int,
+) -> None:
+    if performance is not None:
+        result.data["reliability_metrics"] = performance
+    warning = _reliability_warning(task, performance, class_count)
+    if warning:
+        result.data["reliability_warning"] = warning
+        result.data["summary"] = _summary(result.data)
+
+
+def _apply_validation_result(
+    result: ExplanationResult, validation: dict[str, Any]
+) -> ExplanationResult:
+    result.data["validation_importance"] = validation
+    result.data["summary"] = _summary(result.data)
+    return result
 
 
 def compute_explanations(
@@ -381,6 +556,11 @@ def compute_explanations(
     task: str,
     class_labels: list[Any] | None = None,
     seed: int = 0,
+    *,
+    performance: dict[str, dict[str, float | None]] | None = None,
+    validation_pipeline: Pipeline | None = None,
+    cv_splits: list[tuple[np.ndarray, np.ndarray]] | None = None,
+    deadline: float | None = None,
 ) -> ExplanationResult:
     """Compute global training-only importances and render requested figures."""
     sample_X, sample_y = _sample_rows(X, y, seed, MAX_SAMPLE_ROWS)
@@ -408,7 +588,28 @@ def compute_explanations(
     data["status"] = "completed"
     data["sample_rows"] = len(sample_X)
     data["summary"] = _summary(data)
-    return ExplanationResult(data, images)
+    result = ExplanationResult(data, images)
+    _apply_reliability(result, task, performance, len(class_labels or []))
+    if validation_pipeline is not None and cv_splits is not None:
+        try:
+            validation = _validation_importance(
+                validation_pipeline,
+                X,
+                np.asarray(y),
+                task,
+                cv_splits,
+                seed,
+                deadline,
+            )
+        except Exception as error:
+            validation = {
+                "status": "skipped",
+                "scope": "CV validation folds",
+                "reason": f"{type(error).__name__}: {error}",
+                "completed_folds": 0,
+            }
+        _apply_validation_result(result, validation)
+    return result
 
 
 def _make_shap_plot(
@@ -446,9 +647,12 @@ def _explanation_worker(
     task: str,
     class_labels: list[Any] | None,
     seed: int,
+    performance: dict[str, dict[str, float | None]] | None,
 ) -> None:
     try:
-        result = compute_explanations(pipeline, X, y, task, class_labels, seed)
+        result = compute_explanations(
+            pipeline, X, y, task, class_labels, seed, performance=performance
+        )
         connection.send(("ok", result))
     except Exception as error:
         connection.send(("error", f"{type(error).__name__}: {error}"))
@@ -456,29 +660,35 @@ def _explanation_worker(
         connection.close()
 
 
-def explain_pipeline(
+def _validation_worker(
+    connection: Any,
     pipeline: Pipeline,
     X: pd.DataFrame,
     y: np.ndarray,
     task: str,
-    class_labels: list[Any] | None = None,
-    *,
-    seed: int = 0,
-    time_budget: float | None = DEFAULT_TIME_BUDGET,
-) -> ExplanationResult:
-    """Run explanation work with a hard process-level wall-time limit."""
-    if time_budget is not None and time_budget < 0:
-        raise ValueError("time_budget must be non-negative or None.")
-    if time_budget == 0:
-        return _skipped("Explanation time budget is zero.")
+    cv_splits: list[tuple[np.ndarray, np.ndarray]],
+    seed: int,
+    deadline: float | None,
+) -> None:
+    try:
+        result = _validation_importance(
+            pipeline, X, y, task, cv_splits, seed, deadline
+        )
+        connection.send(("ok", result))
+    except Exception as error:
+        connection.send(("error", f"{type(error).__name__}: {error}"))
+    finally:
+        connection.close()
 
+
+def _run_worker(
+    target: Any,
+    args: tuple[Any, ...],
+    time_budget: float | None,
+) -> tuple[str, Any]:
     context = multiprocessing.get_context("spawn")
     receiver, sender = context.Pipe(duplex=False)
-    process = context.Process(
-        target=_explanation_worker,
-        args=(sender, pipeline, X, y, task, class_labels, seed),
-        daemon=True,
-    )
+    process = context.Process(target=target, args=(sender, *args), daemon=True)
     started = time.monotonic()
     try:
         process.start()
@@ -492,9 +702,7 @@ def explain_pipeline(
             if remaining is not None and remaining <= 0:
                 process.terminate()
                 process.join()
-                return _skipped(
-                    f"Explanation exceeded the {time_budget:g}-second time budget."
-                )
+                return "timeout", None
             if receiver.poll(0.05 if remaining is None else min(0.05, remaining)):
                 break
         if receiver.poll():
@@ -504,27 +712,105 @@ def explain_pipeline(
                 time_budget is not None
                 and time.monotonic() - started > time_budget
             ):
-                return _skipped(
-                    f"Explanation exceeded the {time_budget:g}-second time budget."
-                )
-            if status == "ok":
-                return payload
-            return _skipped(f"Explanation failed: {payload}")
+                return "timeout", None
+            return status, payload
         process.join()
-        return _skipped(
-            f"Explanation worker exited without a result (exit code {process.exitcode})."
+        return "error", (
+            "worker exited without a result "
+            f"(exit code {process.exitcode})"
         )
     except Exception as error:
         if process.is_alive():
             process.terminate()
             process.join()
-        return _skipped(f"Could not run explanation worker: {type(error).__name__}: {error}")
+        return "error", f"{type(error).__name__}: {error}"
     finally:
         receiver.close()
         try:
             sender.close()
         except OSError:
             pass
+
+
+def explain_pipeline(
+    pipeline: Pipeline,
+    X: pd.DataFrame,
+    y: np.ndarray,
+    task: str,
+    class_labels: list[Any] | None = None,
+    *,
+    seed: int = 0,
+    time_budget: float | None = DEFAULT_TIME_BUDGET,
+    performance: dict[str, dict[str, float | None]] | None = None,
+    validation_pipeline: Pipeline | None = None,
+    cv_splits: list[tuple[np.ndarray, np.ndarray]] | None = None,
+) -> ExplanationResult:
+    """Run explanation work with a hard process-level wall-time limit."""
+    if time_budget is not None and time_budget < 0:
+        raise ValueError("time_budget must be non-negative or None.")
+    if time_budget == 0:
+        return _skipped("Explanation time budget is zero.")
+
+    started = time.monotonic()
+    status, payload = _run_worker(
+        _explanation_worker,
+        (pipeline, X, np.asarray(y), task, class_labels, seed, performance),
+        time_budget,
+    )
+    if status != "ok":
+        if status == "timeout":
+            return _skipped(
+                f"Explanation exceeded the {time_budget:g}-second time budget."
+            )
+        return _skipped(f"Explanation failed: {payload}")
+
+    result: ExplanationResult = payload
+    if validation_pipeline is None or cv_splits is None:
+        return result
+    remaining = (
+        None
+        if time_budget is None
+        else time_budget - (time.monotonic() - started)
+    )
+    if remaining is not None and remaining <= 0:
+        return _apply_validation_result(
+            result,
+            {
+                "status": "skipped",
+                "scope": "CV validation folds",
+                "reason": "Explanation time budget exhausted before validation importance.",
+                "completed_folds": 0,
+            },
+        )
+    deadline = None if remaining is None else time.monotonic() + remaining
+    validation_status, validation = _run_worker(
+        _validation_worker,
+        (
+            validation_pipeline,
+            X,
+            np.asarray(y),
+            task,
+            cv_splits,
+            seed,
+            deadline,
+        ),
+        remaining,
+    )
+    if validation_status == "timeout":
+        validation = {
+            "status": "skipped",
+            "scope": "CV validation folds",
+            "reason": "Explanation time budget exhausted during validation importance.",
+            "completed_folds": 0,
+        }
+    elif validation_status != "ok":
+        validation = {
+            "status": "skipped",
+            "scope": "CV validation folds",
+            "reason": f"Validation importance failed: {validation}",
+            "completed_folds": 0,
+        }
+    return _apply_validation_result(result, validation)
 
 
 def _skipped(reason: str) -> ExplanationResult:

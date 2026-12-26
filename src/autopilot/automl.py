@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
+from sklearn.metrics import roc_auc_score
 
 from src.autopilot.clean import (
     RemovedRows,
@@ -97,6 +98,8 @@ class SearchResult:
     warm_start_suggestions: list[dict[str, Any]]
     warm_start_context: dict[str, Any]
     planner_details: dict[str, Any]
+    cv_splits: list[tuple[np.ndarray, np.ndarray]]
+    test_roc_auc: float | None = None
 
 
 @dataclass
@@ -541,6 +544,7 @@ def search_models(
         suggestions,
         warm_start_context,
         planner_details,
+        data.splits,
     )
 
 
@@ -556,7 +560,72 @@ def score_on_test(pipeline: Pipeline, test: pd.DataFrame,
         y = encode_target(class_values(labels, info), search.target_info["classes"])
     predictions = predict_scores(pipeline, test, report.task)
     primary, secondary = TASK_METRICS[report.task]
-    return float(primary.score(y, predictions)), float(secondary.score(y, predictions))
+    primary_score = float(primary.score(y, predictions))
+    search.test_roc_auc = (
+        primary_score
+        if report.task == "binary"
+        else _classification_roc_auc(report.task, y, predictions)
+    )
+    return primary_score, float(secondary.score(y, predictions))
+
+
+def _classification_roc_auc(
+    task: str, labels: np.ndarray, predictions: np.ndarray
+) -> float | None:
+    if task == "regression":
+        return None
+    try:
+        if task == "binary":
+            return float(roc_auc_score(labels, predictions[:, 1]))
+        return float(
+            roc_auc_score(
+                labels, predictions, multi_class="ovr", average="weighted"
+            )
+        )
+    except (IndexError, ValueError):
+        return None
+
+
+def _cv_roc_auc(search: SearchResult) -> float | None:
+    if search.report.task == "regression":
+        return None
+    if search.report.task == "binary":
+        return search.chosen_cv.mean
+    scores = []
+    weights = []
+    for (_, valid), predictions in zip(
+        search.cv_splits, search.chosen_cv.predictions
+    ):
+        score = _classification_roc_auc(
+            search.report.task, search.y[valid], predictions
+        )
+        if score is None:
+            return None
+        scores.append(score)
+        weights.append(len(valid))
+    if not scores:
+        return None
+    return float(np.average(scores, weights=weights))
+
+
+def _explanation_performance(
+    search: SearchResult, test_secondary: float
+) -> dict[str, dict[str, float | None]]:
+    if search.report.task == "regression":
+        return {
+            "cv": {"r2": float(np.mean(search.chosen_cv.secondary))},
+            "test": {"r2": float(test_secondary)},
+        }
+    return {
+        "cv": {
+            "roc_auc": _cv_roc_auc(search),
+            "balanced_accuracy": float(np.mean(search.chosen_cv.secondary)),
+        },
+        "test": {
+            "roc_auc": search.test_roc_auc,
+            "balanced_accuracy": float(test_secondary),
+        },
+    }
 
 
 def run_automl(
@@ -608,6 +677,11 @@ def run_automl(
                 search.target_info["classes"],
                 seed=seed,
                 time_budget=explain_time_budget,
+                performance=_explanation_performance(
+                    search, test_secondary
+                ),
+                validation_pipeline=final_pipeline(search.report, search.chosen),
+                cv_splits=search.cv_splits,
             )
         except Exception as error:
             explanation_result = autopilot_explain.ExplanationResult(

@@ -219,6 +219,34 @@ def test_quality_report_lists_id_and_free_text_columns_as_information() -> None:
     assert not any("customer_id" in warning or "notes" in warning for warning in report.warnings)
 
 
+def test_unique_and_evenly_spaced_datetime_warnings_do_not_drop_columns() -> None:
+    row_count = 300
+    dates = pd.date_range("2025-01-01", periods=row_count)
+    near_unique_dates = dates.to_list()
+    near_unique_dates[150] = near_unique_dates[149]
+    frame = pd.DataFrame(
+        {
+            "signup_date": dates.astype(str),
+            "event_date": pd.Series(near_unique_dates).astype(str),
+            "target": ["no", "yes"] * (row_count // 2),
+        }
+    )
+
+    report = inspect_dataset(frame, target="target")
+    warnings = report.quality_report.warnings
+
+    assert any(
+        "signup_date" in warning and "unique value per row" in warning
+        for warning in warnings
+    )
+    assert any(
+        "event_date" in warning and "near-unique and evenly spaced" in warning
+        for warning in warnings
+    )
+    assert report.column("signup_date").action == "use"
+    assert report.column("event_date").action == "use"
+
+
 def test_float_classification_labels_are_rendered_as_integers() -> None:
     frame = pd.DataFrame(
         {
