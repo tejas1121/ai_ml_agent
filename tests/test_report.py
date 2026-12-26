@@ -13,6 +13,7 @@ from sklearn.ensemble import ExtraTreesClassifier, ExtraTreesRegressor
 import scripts.run_autopilot as cli
 from src.autopilot import automl
 from src.autopilot.models import ZooModel
+from src.autopilot import report as report_module
 from src.autopilot.report import build_report
 from tests.test_models import table
 
@@ -102,11 +103,15 @@ def test_near_chance_warning_is_prominent_and_importance_is_not_claimed(tmp_path
     )
     run_json = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
     run_json["explanation"] = explanation
+    run_json["test"]["roc_auc"] = 0.473423
     (run_dir / "run.json").write_text(json.dumps(run_json), encoding="utf-8")
 
     report = build_report(run_dir).read_text(encoding="utf-8")
 
-    assert report.count(warning) == 2
+    assert report.count(warning) == 3
+    summary = report.split('<section id="summary">', 1)[1].split("</section>", 1)[0]
+    assert summary.index('<div class="warning"') < summary.index("<p>")
+    assert "no better than random guessing (0.5)" in summary
     assert "No reliable feature effects were identified" in report
     assert "reliable validation importance" not in report.lower()
 
@@ -164,8 +169,108 @@ def test_llm_invented_number_falls_back_to_template_text(tmp_path):
     )
 
     assert "987.654%" not in report
-    assert "LLM rewrite not applied; template wording retained" in report
+    assert (
+        "The AI-written summary was not used because it contained a number "
+        "that could not be verified against the results."
+    ) in report
     assert "ranks a positive case above a negative case" in report
+
+
+def test_leaderboard_uses_friendly_headers_and_rounded_values(tmp_path):
+    source = tmp_path / "leaderboard.csv"
+    original = (
+        "rank,model,metric,secondary_metric,stage,status,cv_mean,cv_std,"
+        "default_cv_mean,cv_secondary,fit_seconds,trials,selected,test_score,"
+        "test_secondary,error\n"
+        "1,ridge,rmse,r2,tuned,ok,0.123456,0.000078,0.111111,0.9,"
+        "1.234567,5,True,0.456789,0.8,\n"
+    )
+    source.write_text(original, encoding="utf-8")
+
+    table_html = report_module._leaderboard_table(source)
+
+    assert all(
+        header in table_html
+        for header in (
+            "<th>Rank</th>",
+            "<th>Model</th>",
+            "<th>Stage</th>",
+            "<th>CV score</th>",
+            "<th>CV std</th>",
+            "<th>Test score</th>",
+            "<th>Fit time</th>",
+        )
+    )
+    assert "default_cv_mean" not in table_html
+    assert "secondary_metric" not in table_html
+    assert "<th>error</th>" not in table_html
+    assert "0.1235" in table_html
+    assert "0.0001" in table_html
+    assert "0.4568" in table_html
+    assert "1.2346 s" in table_html
+    assert source.read_text(encoding="utf-8") == original
+
+
+def test_regression_summary_explains_r2_alongside_rmse():
+    summary = report_module._summary(
+        {
+            "task": "regression",
+            "selection_metric": "rmse",
+            "target": "progression",
+            "selected": "ridge",
+            "test": {"rmse": 58.5754, "r2": 0.3309},
+        },
+        "diabetes",
+    )
+
+    assert "58.5754" in summary
+    assert "explains about 33% of the variation in progression" in summary
+
+
+def test_missing_quality_findings_are_deduplicated_and_handled_by_type(tmp_path):
+    run_dir = _saved_run(tmp_path, "binary")
+    run_json = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    quality = run_json["dataset_report"]["quality_report"]
+    quality["missing_percent_by_column"] = {"age": 40.0, "target": 5.0}
+    age_warning = "Column 'age' is 40% missing; missing-value indicators will be added."
+    target_warning = "Column 'target' is 5% missing."
+    quality["warnings"].extend([age_warning, target_warning])
+    run_json["warnings"].extend([age_warning, target_warning, age_warning])
+    run_json["rows_removed_before_split"]["missing_target"] = 3
+    run_json["rows_removed_before_split"]["total"] = 3
+    (run_dir / "run.json").write_text(json.dumps(run_json), encoding="utf-8")
+
+    report = build_report(run_dir).read_text(encoding="utf-8")
+    missing_section = report.split("<h4>Missing values by column</h4>", 1)[1].split(
+        "</table>", 1
+    )[0]
+
+    assert "Column 'age' is 40% missing" not in report
+    assert missing_section.count("<td>age</td>") == 1
+    assert "Missing feature values are imputed" in missing_section
+    assert "Rows with missing target values were removed" in missing_section
+
+
+def test_empty_tuning_parameters_are_reported_as_default_settings(tmp_path):
+    run_dir = _saved_run(tmp_path, "binary")
+    run_json = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    run_json["tuning"] = [
+        {
+            "model": "extra_trees",
+            "stopped_by": "trial limit",
+            "trials": 5,
+            "failed_trials": 0,
+            "seconds": 1.0,
+            "improved": False,
+            "best_parameters": {},
+        }
+    ]
+    (run_dir / "run.json").write_text(json.dumps(run_json), encoding="utf-8")
+
+    report = build_report(run_dir).read_text(encoding="utf-8")
+
+    assert "kept default settings" in report
+    assert "best parameters {}" not in report
 
 
 def test_no_report_skips_report_generation(monkeypatch, tmp_path):

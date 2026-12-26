@@ -28,6 +28,7 @@ main{max-width:1050px;margin:2rem auto;padding:0 1rem}
 h1,h2{line-height:1.2}h1{font-size:2rem}h2{font-size:1.4rem;margin-top:0}
 section{background:#fff;border:1px solid #dfe4eb;border-radius:10px;
   padding:1.25rem 1.5rem;margin:1rem 0;overflow-wrap:anywhere}
+.selected{font-weight:600}
 .warning{border-left:5px solid #b45309;background:#fff7ed;padding:.7rem 1rem;
   font-weight:600}
 .muted{color:#586477}.scroll{overflow-x:auto}
@@ -114,62 +115,122 @@ def _list(items: list[str], empty: str = "None recorded.") -> str:
     return "<ul>" + "".join(f"<li>{item}</li>" for item in items) + "</ul>"
 
 
-def _summary(run: dict[str, Any], dataset_name: str) -> str:
+def _summary_warning(run: dict[str, Any]) -> str:
+    warnings = []
+    explanation = run.get("explanation", {})
+    reliability_warning = (
+        explanation.get("reliability_warning")
+        if isinstance(explanation, dict)
+        else None
+    )
+    if reliability_warning:
+        warnings.append(str(reliability_warning))
+
+    task = run.get("task")
+    metric = run.get("selection_metric")
+    test = run.get("test", {})
+    score = test.get(metric) if isinstance(test, dict) else None
+    if task == "binary" and metric == "roc_auc" and score is not None:
+        try:
+            auc = float(score)
+        except (TypeError, ValueError):
+            auc = math.nan
+        if math.isfinite(auc) and auc < 0.5:
+            warnings.append(
+                f"The test ROC-AUC is {auc:.4f}, below 0.5; the model is no better "
+                "than random guessing (0.5)."
+            )
+    return " ".join(warnings)
+
+
+def _summary(
+    run: dict[str, Any],
+    dataset_name: str,
+    paragraph_override: str | None = None,
+    llm_note: str | None = None,
+) -> str:
     task = str(run.get("task", "unknown"))
     metric = str(run.get("selection_metric", ""))
     test = run.get("test", {})
     score = test.get(metric) if isinstance(test, dict) else None
     selected = _escape(run.get("selected", "Not recorded"))
-    score_text = _number(score, 4)
-    if task == "binary" and metric == "roc_auc" and score is not None:
-        score_text = f"{float(score) * 100:.1f}%"
-        sentence = (
-            f"The model ranks a positive case above a negative case "
-            f"{score_text} of the time (ROC-AUC)."
-        )
-    elif task == "multiclass" and metric == "f1_macro":
-        sentence = (
-            f"The model's macro F1 score is {score_text}; this gives each "
-            "class equal weight when combining precision and recall."
-        )
-    elif task == "regression" and metric == "rmse":
-        sentence = (
-            f"The test root-mean-square prediction error is {score_text} "
-            "target units; lower is better."
-        )
-    else:
-        sentence = f"The test {metric or 'score'} is {score_text}."
-
     secondary_metric = {
         "binary": "balanced_accuracy",
         "multiclass": "balanced_accuracy",
         "regression": "r2",
     }.get(task)
     secondary = test.get(secondary_metric) if secondary_metric else None
-    details = (
-        f"<p>{_escape(sentence)}</p>"
-        f"<p>For <strong>{_escape(dataset_name)}</strong>, the target is "
-        f"<strong>{_escape(run.get('target', 'Not recorded'))}</strong> "
-        f"({_escape(task)}); the selected model is "
-        f"<strong>{selected}</strong>.</p>"
-    )
-    if secondary is not None:
+
+    if paragraph_override is not None:
+        details = f"<p>{_escape(paragraph_override)}</p>"
+    else:
+        score_text = _number(score, 4)
+        if task == "binary" and metric == "roc_auc" and score is not None:
+            score_text = f"{float(score) * 100:.1f}%"
+            sentence = (
+                f"The model ranks a positive case above a negative case "
+                f"{score_text} of the time (ROC-AUC)."
+            )
+        elif task == "multiclass" and metric == "f1_macro":
+            sentence = (
+                f"The model's macro F1 score is {score_text}; this gives each "
+                "class equal weight when combining precision and recall."
+            )
+        elif task == "regression" and metric == "rmse":
+            sentence = (
+                f"The test root-mean-square prediction error is {score_text} "
+                "target units; lower is better."
+            )
+        else:
+            sentence = f"The test {metric or 'score'} is {score_text}."
+
+        details = (
+            f"<p>{_escape(sentence)}</p>"
+            f"<p>For <strong>{_escape(dataset_name)}</strong>, the target is "
+            f"<strong>{_escape(run.get('target', 'Not recorded'))}</strong> "
+            f"({_escape(task)}); the selected model is "
+            f"<strong>{selected}</strong>.</p>"
+        )
+        if task == "regression" and secondary is not None:
+            target = _escape(run.get("target", "the target"))
+            r2 = float(secondary)
+            if r2 >= 0:
+                details += (
+                    f"<p>The model explains about {r2 * 100:.0f}% of the variation "
+                    f"in {target} (R² {_number(r2)}).</p>"
+                )
+            else:
+                details += (
+                    f"<p>R² is {_number(r2)}, below zero, meaning the model performs "
+                    f"worse than predicting the average {target} value.</p>"
+                )
+    if secondary is not None and task != "regression":
         details += (
             f"<p>Also reported: {_escape(secondary_metric)} "
             f"{_number(secondary)}.</p>"
         )
+    if llm_note:
+        details += f'<p class="muted">{_escape(llm_note)}</p>'
+    warning = _summary_warning(run)
+    if warning:
+        details = f'<div class="warning" role="note">{_escape(warning)}</div>' + details
     return _section("Summary", details, "summary")
 
 
-def _quality_handling(warning: str) -> str:
+def _quality_handling(warning: str, target: str) -> str:
     lowered = warning.casefold()
+    if "missing" in lowered:
+        target_quoted = target and (
+            f"'{target}'" in warning or f'"{target}"' in warning
+        )
+        if target_quoted or "missing target" in lowered:
+            return "Rows with missing target values were removed before splitting; see removal counts."
+        return (
+            "Missing feature values are imputed by pipeline preprocessing; "
+            "the warning notes whether missing-value indicators were added."
+        )
     if "duplicate" in lowered:
         return "Exact duplicate rows are removed before the train/test split; counts are below."
-    if "missing" in lowered:
-        return (
-            "Missing target rows are counted among removals; feature missingness is handled "
-            "by pipeline preprocessing."
-        )
     if "outlier" in lowered:
         return "This is reported as a diagnostic; values are not automatically removed."
     return (
@@ -222,10 +283,23 @@ def _data_section(run: dict[str, Any]) -> str:
         for name, reason in dropped.items()
     ]
 
+    missing_columns = quality.get("missing_percent_by_column", {})
+
+    def warning_is_covered_by_missing_table(warning: str) -> bool:
+        match = re.search(r"""Column\s+(['"])(.*?)\1\s+is\b""", warning, re.IGNORECASE)
+        return bool(
+            "missing" in warning.casefold()
+            and match
+            and match.group(2) in missing_columns
+            and float(missing_columns[match.group(2)]) > 0
+        )
+
     warnings = list(dict.fromkeys([*(run.get("warnings") or []), *(quality.get("warnings") or [])]))
+    warnings = [warning for warning in warnings if not warning_is_covered_by_missing_table(warning)]
     warning_items = [
         f"<strong>{_escape(warning)}</strong><br>"
-        f"<span class=\"muted\">Handling: {_escape(_quality_handling(str(warning)))}</span>"
+        f"<span class=\"muted\">Handling: "
+        f"{_escape(_quality_handling(str(warning), str(run.get('target', ''))))}</span>"
         for warning in warnings
     ]
 
@@ -286,16 +360,29 @@ def _data_section(run: dict[str, Any]) -> str:
         else ""
     )
 
-    missing_columns = quality.get("missing_percent_by_column", {})
-    missing_rows = [
-        f"<tr><td>{_escape(name)}</td><td>{_number(percent, 1)}%</td></tr>"
-        for name, percent in missing_columns.items()
-        if float(percent) > 0
-    ]
+    target_name = str(run.get("target", ""))
+    missing_rows = []
+    for name, percent in missing_columns.items():
+        if float(percent) <= 0:
+            continue
+        if str(name) == target_name:
+            handling = (
+                "Rows with missing target values were removed before splitting; "
+                "see removal counts."
+            )
+        else:
+            handling = (
+                "Missing feature values are imputed by pipeline preprocessing; "
+                "the run's warning notes whether missing-value indicators were added."
+            )
+        missing_rows.append(
+            f"<tr><td>{_escape(name)}</td><td>{_number(percent, 1)}%</td>"
+            f"<td>{_escape(handling)}</td></tr>"
+        )
     if missing_rows:
         diagnostics += (
             "<h4>Missing values by column</h4><div class=\"scroll\"><table>"
-            "<thead><tr><th>Column</th><th>Missing</th></tr></thead><tbody>"
+            "<thead><tr><th>Column</th><th>Missing</th><th>Handling</th></tr></thead><tbody>"
             + "".join(missing_rows)
             + "</tbody></table></div>"
         )
@@ -337,15 +424,52 @@ def _leaderboard_table(path: Path) -> str:
         return "<p>Leaderboard CSV was not saved for this run.</p>"
     with path.open(encoding="utf-8-sig", newline="") as file:
         reader = csv.DictReader(file)
-        headers = reader.fieldnames or []
         rows = list(reader)
-    if not headers:
+    if not reader.fieldnames:
         return "<p>Leaderboard CSV contains no table.</p>"
-    header_html = "".join(f"<th>{_escape(header)}</th>" for header in headers)
-    row_html = "".join(
-        "<tr>" + "".join(f"<td>{_escape(value or '')}</td>" for value in row.values()) + "</tr>"
-        for row in rows
-    )
+    display_columns = [
+        ("rank", "Rank"),
+        ("model", "Model"),
+        ("stage", "Stage"),
+        ("cv_mean", "CV score"),
+        ("cv_std", "CV std"),
+        ("test_score", "Test score"),
+        ("fit_seconds", "Fit time"),
+    ]
+
+    def present(value: Any) -> bool:
+        return value is not None and str(value).strip().casefold() not in {
+            "",
+            "nan",
+            "none",
+        }
+
+    display_columns = [
+        (key, label)
+        for key, label in display_columns
+        if any(present(row.get(key)) for row in rows)
+    ]
+    header_html = "".join(f"<th>{_escape(label)}</th>" for _, label in display_columns)
+    rendered_rows = []
+    for row in rows:
+        cells = []
+        for key, _ in display_columns:
+            value = row.get(key)
+            if not present(value):
+                rendered = "—"
+            elif key == "rank":
+                rendered = str(int(float(value)))
+            elif key in {"cv_mean", "cv_std", "test_score", "fit_seconds"}:
+                rendered = f"{float(value):.4f}"
+                if key == "fit_seconds":
+                    rendered += " s"
+            else:
+                rendered = str(value)
+            cells.append(f"<td>{_escape(rendered)}</td>")
+        selected = str(row.get("selected", "")).casefold() in {"true", "1"}
+        class_name = ' class="selected"' if selected else ""
+        rendered_rows.append(f"<tr{class_name}>" + "".join(cells) + "</tr>")
+    row_html = "".join(rendered_rows)
     return (
         "<div class=\"scroll\"><table><thead><tr>"
         + header_html
@@ -359,12 +483,17 @@ def _search_section(run: dict[str, Any], run_dir: Path) -> str:
     tuning_items = []
     for item in run.get("tuning", []):
         model = _escape(item.get("model", "unknown"))
-        parameters = json.dumps(item.get("best_parameters", {}), ensure_ascii=False, default=str)
+        best_parameters = item.get("best_parameters", {})
+        parameter_text = (
+            "kept default settings"
+            if not best_parameters
+            else "best parameters "
+            + f"<code>{_escape(json.dumps(best_parameters, ensure_ascii=False, default=str))}</code>"
+        )
         tuning_items.append(
             f"<strong>{model}</strong>: {_escape(item.get('stopped_by', 'Not recorded'))}; "
             f"{_escape(item.get('trials', 0))} trials, "
-            f"{_escape(item.get('failed_trials', 0))} failed; best parameters "
-            f"<code>{_escape(parameters)}</code>; "
+            f"{_escape(item.get('failed_trials', 0))} failed; {parameter_text}; "
             f"{_number(item.get('seconds'), 2)} seconds; "
             f"improved: {_escape('yes' if item.get('improved') else 'no')}."
         )
@@ -651,16 +780,20 @@ def _rewrite_paragraphs(
         if not rewritten_numbers[0].issubset(original_numbers[0]) or not rewritten_numbers[
             1
         ].issubset(original_numbers[1]):
-            raise ValueError("LLM rewrite introduced a number not present in the report facts.")
+            return (
+                summary_text,
+                limitations_text,
+                "The AI-written summary was not used because it contained a number "
+                "that could not be verified against the results.",
+            )
         cached = bool(getattr(response, "cached", False))
         cache_note = "LLM rewrite applied" + (" from cache." if cached else ".")
         return content["summary"], content["limitations"], cache_note
-    except Exception as error:
+    except Exception:
         return (
             summary_text,
             limitations_text,
-            "LLM rewrite not applied; template wording retained "
-            f"({_escape(type(error).__name__)}: {_escape(str(error)[:240])}).",
+            "The AI-written summary was unavailable; the template wording is shown instead.",
         )
 
 
@@ -676,13 +809,16 @@ def build_report(
     pipeline = _read_json(run_dir / "pipeline.json")
     dataset_name = str(run.get("source_file_name") or run_dir.name)
 
-    summary_section = _summary(run, dataset_name)
-    data_section = _data_section(run)
-    search_section = _search_section(run, run_dir)
     explanation = run.get("explanation", {})
     explanation_path = run_dir / "explanations.json"
     if explanation_path.is_file():
         explanation = _read_json(explanation_path)
+    if explanation:
+        run["explanation"] = explanation
+
+    summary_section = _summary(run, dataset_name)
+    data_section = _data_section(run)
+    search_section = _search_section(run, run_dir)
     explanation_section = _explanation_section(run, run_dir)
 
     limitations_section = _limitations(run, explanation)
@@ -693,16 +829,12 @@ def build_report(
         summary_text, limitations_text, llm_status = _rewrite_paragraphs(
             run, pipeline, summary_text, limitations_text, client
         )
-        summary_section = _section(
-            "Summary",
-            f"<p>{_escape(summary_text)}</p>"
-            + f'<p class="muted">{_escape(llm_status)}</p>',
-            "summary",
+        summary_section = _summary(
+            run, dataset_name, paragraph_override=summary_text, llm_note=llm_status
         )
         limitations_section = _section(
             "Limitations",
-            _list([_escape(line) for line in limitations_text.splitlines() if line])
-            + f'<p class="muted">{_escape(llm_status)}</p>',
+            _list([_escape(line) for line in limitations_text.splitlines() if line]),
             "limitations",
         )
 
@@ -738,6 +870,18 @@ def _summary_plain(run: dict[str, Any], dataset_name: str) -> str:
         score_sentence = f"The macro F1 score is {_number(score)}."
     elif task == "regression" and metric == "rmse":
         score_sentence = f"The test RMSE is {_number(score)} target units."
+        r2 = test.get("r2") if isinstance(test, dict) else None
+        target = run.get("target", "the target")
+        if r2 is not None and float(r2) >= 0:
+            score_sentence += (
+                f" The model explains about {float(r2) * 100:.0f}% of the "
+                f"variation in {target} (R² {_number(r2)})."
+            )
+        elif r2 is not None:
+            score_sentence += (
+                f" R² is {_number(r2)}, below zero, meaning the model performs "
+                f"worse than predicting the average {target} value."
+            )
     else:
         score_sentence = f"The test {metric or 'score'} is {_number(score)}."
     return (
