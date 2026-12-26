@@ -51,6 +51,7 @@ from src.autopilot.models import (
 )
 from src.autopilot import meta as autopilot_meta
 from src.autopilot import planner as autopilot_planner
+from src.autopilot import explain as autopilot_explain
 from src.autopilot.pipeline import save_pipeline
 from src.autopilot.target import TargetResult, detect_target, detect_task_type
 from src.autopilot.tuning import (
@@ -105,6 +106,7 @@ class AutoMLResult:
     pipeline: Pipeline
     search: SearchResult
     details: dict[str, Any]
+    explanations: autopilot_explain.ExplanationResult | None = None
 
     @property
     def leaderboard(self) -> Leaderboard:
@@ -126,7 +128,24 @@ class AutoMLResult:
         text.write_text(s.leaderboard.to_text() + "\n", encoding="utf-8")
         details.write_text(json.dumps(self.details, indent=2, ensure_ascii=False, default=str),
                            encoding="utf-8")
-        return [*written, csv, text, details]
+        explanation_files = []
+        if self.explanations is not None:
+            explanation_json = folder / "explanations.json"
+            explanation_json.write_text(
+                json.dumps(
+                    self.explanations.data,
+                    indent=2,
+                    ensure_ascii=False,
+                    default=str,
+                ),
+                encoding="utf-8",
+            )
+            explanation_files.append(explanation_json)
+            for name, image in self.explanations.images.items():
+                image_path = folder / name
+                image_path.write_bytes(image)
+                explanation_files.append(image_path)
+        return [*written, csv, text, details, *explanation_files]
 
 
 def prepare_table(
@@ -548,9 +567,17 @@ def run_automl(
     seed: int = 0,
     test_size: float = 0.2,
     progress: Callable[[str], None] = lambda message: None,
+    explain: bool = False,
+    explain_time_budget: float | None = autopilot_explain.DEFAULT_TIME_BUDGET,
     **search_options: Any,
 ) -> AutoMLResult:
     """Run the whole flow. ``search_options`` are those of ``search_models``."""
+    if explain_time_budget is not None and (
+        not math.isfinite(explain_time_budget) or explain_time_budget < 0
+    ):
+        raise ValueError(
+            "explain_time_budget must be a finite non-negative number or None."
+        )
     start = time.perf_counter()
     table = prepare_table(df, target, task, test_size)
     train, test = holdout_split(table, test_size, seed)
@@ -570,6 +597,29 @@ def run_automl(
     memory_run_id = autopilot_meta.save_autopilot_run(
         search.meta_features, search.memory_models
     )
+    explanation_result = None
+    if explain:
+        try:
+            explanation_result = autopilot_explain.explain_pipeline(
+                pipeline,
+                search.X,
+                search.y,
+                table.task,
+                search.target_info["classes"],
+                seed=seed,
+                time_budget=explain_time_budget,
+            )
+        except Exception as error:
+            explanation_result = autopilot_explain.ExplanationResult(
+                {
+                    "status": "skipped",
+                    "reason": f"{type(error).__name__}: {error}",
+                    "summary": (
+                        f"Explanations skipped: {type(error).__name__}: {error}"
+                    ),
+                }
+            )
+        board.tuning_summary += "\n" + explanation_result.to_text()
     planner_enabled = bool(search_options.get("planner", False))
     recorded_search_options = {
         key: value for key, value in search_options.items() if key != "zoo"
@@ -620,7 +670,9 @@ def run_automl(
     }
     if planner_enabled:
         details["planner"] = search.planner_details
-    return AutoMLResult(pipeline, search, details)
+    if explain:
+        details["explanation"] = explanation_result.data
+    return AutoMLResult(pipeline, search, details, explanation_result)
 
 
 def _changed_parameters(model: ZooModel) -> dict[str, Any]:

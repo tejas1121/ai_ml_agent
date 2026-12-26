@@ -57,6 +57,26 @@ def main(argv: list[str] | None = None) -> int:
                         help="tuning trials per model; 0 skips tuning (default 30)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--no-ensemble", action="store_true", help="only consider single models")
+    explanation_group = parser.add_mutually_exclusive_group()
+    explanation_group.add_argument(
+        "--explain",
+        dest="explain",
+        action="store_true",
+        help="explain the selected pipeline on training rows (default)",
+    )
+    explanation_group.add_argument(
+        "--no-explain",
+        dest="explain",
+        action="store_false",
+        help="skip model explanations",
+    )
+    parser.set_defaults(explain=True)
+    parser.add_argument(
+        "--explain-time-budget",
+        type=_not_negative,
+        default=120.0,
+        help="maximum explanation time in seconds; 0 means no limit (default 120)",
+    )
     parser.add_argument(
         "--warm-start",
         action="store_true",
@@ -110,6 +130,8 @@ def main(argv: list[str] | None = None) -> int:
         load_table(args.path), args.target, args.task, seed=args.seed,
         max_trials=args.max_trials, time_budget=args.time_budget or None,
         ensemble=not args.no_ensemble, drop_columns=args.drop, keep_columns=args.keep,
+        explain=args.explain,
+        explain_time_budget=args.explain_time_budget or None,
         warm_start=args.warm_start,
         warm_start_max_distance=args.warm_start_max_distance,
         warm_start_near_duplicate_distance=args.warm_start_near_duplicate_distance,

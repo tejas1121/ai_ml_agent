@@ -10,3 +10,5 @@ tqdm
 scipy
 openpyxl
 optuna
+shap
+matplotlib

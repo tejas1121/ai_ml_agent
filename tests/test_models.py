@@ -364,8 +364,16 @@ def test_command_line(tmp_path, capsys, monkeypatch):
                      "--time-budget", "0", "--out", str(out)]) == 0
     printed = capsys.readouterr().out
     assert "LEADERBOARD" in printed and "stopped by the TRIAL LIMIT" in printed
-    assert {p.name for p in out.iterdir()} == {
-        "pipeline.joblib", "pipeline.json", "leaderboard.csv", "leaderboard.txt", "run.json"}
+    output_files = {p.name for p in out.iterdir()}
+    assert {
+        "pipeline.joblib",
+        "pipeline.json",
+        "leaderboard.csv",
+        "leaderboard.txt",
+        "run.json",
+        "explanations.json",
+        "feature_importance.png",
+    } <= output_files
     details = json.loads((out / "run.json").read_text(encoding="utf-8"))
     assert details["search_options"]["max_trials"] == 2 and details["reproducible_from_seed"]
     with pytest.raises(SystemExit, match="frozen"):

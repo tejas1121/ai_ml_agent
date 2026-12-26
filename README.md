@@ -181,6 +181,13 @@ when `--warm-start` is enabled. Planning is off by default. Configure its budget
 with `--planner-iterations` (default 6), `--planner-time-budget` (default 900
 seconds; 0 means no limit), and `--planner-improvement-margin` (default 0.002).
 
+Explanations are enabled by default in the AutoPilot CLI; use `--no-explain` to
+skip them. Global SHAP explanations and raw-column permutation fallback use
+training rows only, and the fallback is labelled as such. Explanations have a
+120-second wall-time budget by default (`--explain-time-budget 0` removes the
+limit). `run.json` and the leaderboard include the summary; saved runs also
+include `explanations.json` and available feature-importance/SHAP PNGs.
+
 | task | selection metric | also reported |
 | --- | --- | --- |
 | binary | ROC-AUC | balanced accuracy |
@@ -188,8 +195,9 @@ seconds; 0 means no limit), and `--planner-improvement-margin` (default 0.002).
 | regression | RMSE | R2 |
 
 `results/demo/<file name>/` receives `pipeline.joblib`, `pipeline.json`,
-`leaderboard.csv`, `leaderboard.txt` and `run.json`, replacing an earlier run of
-the same file. `--time-budget` (seconds, default 300) and `--max-trials` (per
+`leaderboard.csv`, `leaderboard.txt`, `run.json`, and (when enabled)
+`explanations.json` with available PNGs, replacing an earlier run of the same
+file. `--time-budget` (seconds, default 300) and `--max-trials` (per
 model, default 30) limit tuning only; the seven default models always run. The
 summary says which limit stopped tuning. For benchmark runs that repeat exactly
 on the same computer and library versions, remove the time limit:
