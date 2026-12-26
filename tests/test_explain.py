@@ -347,7 +347,10 @@ def test_random_target_gets_reliability_warning_and_real_signal_does_not(tmp_pat
     warning = random_result.details["explanation"]["reliability_warning"]
     assert "close to chance" in warning
     assert "likely reflect noise" in warning
-    assert warning in random_result.leaderboard.to_text()
+    assert (
+        "No reliable feature effects: model performance is close to chance."
+        in random_result.leaderboard.to_text()
+    )
     random_result.save(tmp_path / "random")
     saved_run = json.loads((tmp_path / "random" / "run.json").read_text())
     saved_explanation = json.loads(
@@ -356,11 +359,17 @@ def test_random_target_gets_reliability_warning_and_real_signal_does_not(tmp_pat
     assert saved_run["explanation"]["reliability_warning"] == warning
     assert saved_explanation["reliability_warning"] == warning
     assert saved_explanation["validation_importance"]["status"] == "completed"
-    assert (
-        saved_explanation["summary"]
-        == "No feature has a reliable effect on predictions. "
-        "Warning: Model performance is close to chance; feature importances "
-        "likely reflect noise."
+    assert saved_explanation["summary"] == (
+        "No reliable feature effects: model performance is close to chance."
+    )
+    assert "%" not in saved_explanation["summary"]
+    assert saved_explanation["validation_importance"]["reliable"] is False
+    assert all(
+        item["reliable"] is False
+        and item["importance"] == 0
+        and item["share_percent"] == 0
+        and "observed_mean_importance" in item
+        for item in saved_explanation["validation_importance"]["original_columns"]
     )
 
     signal_rng = np.random.default_rng(123)
@@ -399,6 +408,7 @@ def test_random_target_gets_reliability_warning_and_real_signal_does_not(tmp_pat
         "Top features (validation importance)"
         in signal_result.details["explanation"]["summary"]
     )
+    assert "%" in signal_result.details["explanation"]["summary"]
 
 
 def test_good_auc_on_imbalanced_data_suppresses_balanced_accuracy_warning():
@@ -525,6 +535,46 @@ def test_validation_importance_is_near_zero_for_random_row_identifier():
             "validation_importance": validation,
         }
     ) == "No feature has a reliable effect on predictions."
+
+
+def test_diabetes_real_signal_retains_reliable_percentages():
+    from sklearn.datasets import load_diabetes
+
+    frame = load_diabetes(as_frame=True).frame
+    result = automl.run_automl(
+        frame,
+        "target",
+        task="regression",
+        zoo=[ZooModel("ridge", "linear", Ridge())],
+        folds=5,
+        max_trials=0,
+        ensemble=False,
+        seed=11,
+    )
+
+    validation = explain._validation_importance(
+        automl.final_pipeline(result.search.report, result.search.chosen),
+        result.search.X,
+        result.search.y,
+        "regression",
+        result.search.cv_splits,
+        seed=11,
+    )
+    summary = explain._summary(
+        {
+            "method": "LinearExplainer",
+            "overall": {"original_columns": []},
+            "validation_importance": validation,
+        }
+    )
+
+    assert validation["reliable_features"] > 0
+    assert "Top features (validation importance)" in summary
+    assert "%" in summary
+    for item in validation["original_columns"]:
+        assert item["reliability_threshold"] == pytest.approx(
+            3 * item["std"] / np.sqrt(validation["folds"])
+        )
 
 
 def test_validation_importance_timeout_is_reported_without_losing_training_result(

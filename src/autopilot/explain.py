@@ -367,6 +367,9 @@ def _permutation_explanations(
 
 
 def _summary(data: dict[str, Any]) -> str:
+    if data.get("reliability_warning"):
+        return "No reliable feature effects: model performance is close to chance."
+
     validation = data.get("validation_importance", {})
     validation_entries = validation.get("original_columns", [])
     use_validation = (
@@ -521,7 +524,7 @@ def _validation_importance(
             else 0.0
         )
         threshold = (
-            2.0 * std / math.sqrt(fold_count)
+            3.0 * std / math.sqrt(fold_count)
             if fold_count > 1
             else None
         )
@@ -529,6 +532,7 @@ def _validation_importance(
         entries.append(
             {
                 "name": column,
+                "observed_mean_importance": mean_importance,
                 "importance": mean_importance if reliable else 0.0,
                 "std": std,
                 "reliability_threshold": threshold,
@@ -596,6 +600,18 @@ def _apply_reliability(
 def _apply_validation_result(
     result: ExplanationResult, validation: dict[str, Any]
 ) -> ExplanationResult:
+    if result.data.get("reliability_warning") and validation.get("status") == "completed":
+        validation["reliable"] = False
+        validation["reliability_reason"] = (
+            "Model performance is close to chance; feature importances likely reflect noise."
+        )
+        validation["reliable_features"] = 0
+        for item in validation.get("original_columns", []):
+            item["reliable"] = False
+            item["importance"] = 0.0
+            item["share_percent"] = 0.0
+    elif validation.get("status") == "completed":
+        validation["reliable"] = validation.get("reliable_features", 0) > 0
     result.data["validation_importance"] = validation
     result.data["summary"] = _summary(result.data)
     return result
