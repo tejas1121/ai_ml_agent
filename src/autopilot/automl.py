@@ -49,9 +49,18 @@ from src.autopilot.models import (
     model_zoo,
     predict_scores,
 )
+from src.autopilot import meta as autopilot_meta
+from src.autopilot import planner as autopilot_planner
 from src.autopilot.pipeline import save_pipeline
 from src.autopilot.target import TargetResult, detect_target, detect_task_type
-from src.autopilot.tuning import TRIAL_LIMIT, TuningResult, tune_models, tuning_summary
+from src.autopilot.tuning import (
+    TRIAL_LIMIT,
+    TuningResult,
+    normalize_search_parameters,
+    tune_models,
+    tuning_summary,
+    validate_warm_start_parameters,
+)
 
 MIN_ROWS = 30
 ENSEMBLE_SIZE = 3
@@ -81,6 +90,12 @@ class SearchResult:
     leaderboard: Leaderboard
     tuning: list[TuningResult]
     ensemble_note: str
+    meta_features: dict[str, Any]
+    memory_models: list[dict[str, Any]]
+    retrieved_datasets: list[dict[str, Any]]
+    warm_start_suggestions: list[dict[str, Any]]
+    warm_start_context: dict[str, Any]
+    planner_details: dict[str, Any]
 
 
 @dataclass
@@ -162,6 +177,24 @@ def holdout_split(table: ModellingTable, test_size: float = 0.2,
     return train.reset_index(drop=True), test.reset_index(drop=True)
 
 
+def _planner_leaderboard_summary(board: Leaderboard) -> str:
+    """Provide deterministic CV facts without volatile timings or test scores."""
+    def score(value: float | None) -> str:
+        return "-" if value is None else f"{value:.6f}"
+
+    lines = [f"Task: {board.task}; selection metric: {board.metric.name}."]
+    for row in board.ranked():
+        if row.status != "ok":
+            lines.append(f"{row.model}: failed ({row.error})")
+            continue
+        lines.append(
+            f"{row.model}: stage={row.stage}, CV={score(row.cv_mean)}, "
+            f"std={score(row.cv_std)}, secondary={score(row.cv_secondary)}, "
+            f"trials={row.trials}, selected={row.selected}."
+        )
+    return "\n".join(lines)
+
+
 def search_models(
     train: pd.DataFrame,
     target: str,
@@ -177,6 +210,15 @@ def search_models(
     keep_columns: Iterable[str] = (),
     zoo: list[ZooModel] | None = None,
     progress: Callable[[str], None] = lambda message: None,
+    warm_start: bool = False,
+    warm_start_max_distance: float = autopilot_meta.DEFAULT_MAX_DISTANCE,
+    warm_start_near_duplicate_distance: float = (
+        autopilot_meta.DEFAULT_NEAR_DUPLICATE_DISTANCE
+    ),
+    planner: bool = False,
+    planner_iterations: int = autopilot_planner.DEFAULT_ITERATIONS,
+    planner_time_budget: float | None = autopilot_planner.DEFAULT_TIME_BUDGET,
+    planner_improvement_margin: float = autopilot_planner.DEFAULT_IMPROVEMENT_MARGIN,
 ) -> SearchResult:
     """Choose a model using training rows only."""
     report = inspect_dataset(train, target=target, task=task,
@@ -185,16 +227,121 @@ def search_models(
     data = FoldData(report, X, y, folds, seed)
     metric, _ = TASK_METRICS[task]
     board = Leaderboard(task)
+    meta_features = autopilot_meta.compute_meta_features(X, y, task)
+    if not math.isfinite(warm_start_max_distance) or warm_start_max_distance < 0:
+        raise ValueError("warm_start_max_distance must be a finite non-negative number.")
+    if (
+        not math.isfinite(warm_start_near_duplicate_distance)
+        or warm_start_near_duplicate_distance < 0
+    ):
+        raise ValueError(
+            "warm_start_near_duplicate_distance must be a finite non-negative number."
+        )
+    if planner_iterations < 0:
+        raise ValueError("planner_iterations must be non-negative.")
+    if planner_time_budget is not None and (
+        not math.isfinite(planner_time_budget) or planner_time_budget < 0
+    ):
+        raise ValueError("planner_time_budget must be a finite non-negative number or None.")
+    if (
+        not math.isfinite(planner_improvement_margin)
+        or planner_improvement_margin < 0
+    ):
+        raise ValueError(
+            "planner_improvement_margin must be a finite non-negative number."
+        )
+    warm_start_context = (
+        autopilot_meta.retrieve_warm_start_context(
+            meta_features,
+            task,
+            max_distance=warm_start_max_distance,
+            near_duplicate_distance=warm_start_near_duplicate_distance,
+        )
+        if warm_start else {
+            "candidate_count": 0,
+            "reference_count": 0,
+            "candidate_datasets": [],
+            "retrieved_datasets": [],
+            "too_far_datasets": [],
+            "near_duplicate_datasets": [],
+            "skip_reason": "",
+            "status": "disabled",
+            "max_distance": warm_start_max_distance,
+            "near_duplicate_distance": warm_start_near_duplicate_distance,
+        }
+    )
+    retrieved_datasets = warm_start_context["retrieved_datasets"]
+    suggestions = (
+        autopilot_meta.suggest_warm_start(
+            meta_features,
+            task,
+            max_distance=warm_start_max_distance,
+            near_duplicate_distance=warm_start_near_duplicate_distance,
+            retrieval_context=warm_start_context,
+        )
+        if warm_start else []
+    )
+    original_zoo = list(zoo if zoo is not None else model_zoo(task, seed, len(X)))
+    zoo_models = list(original_zoo)
+    suggested_order = [
+        suggestion["model_family"] for suggestion in suggestions
+        if suggestion["model_family"] in {model.name for model in zoo_models}
+    ]
+    order = {family: position for position, family in enumerate(suggested_order)}
+    original_order = {model.name: position for position, model in enumerate(original_zoo)}
+    zoo_models.sort(
+        key=lambda model: (order.get(model.name, len(order)), original_order[model.name])
+    )
+
+    warm_start_parameters: dict[str, list[dict[str, Any]]] = {}
+    for suggestion in suggestions:
+        family = suggestion["model_family"]
+        model = next((candidate for candidate in zoo_models if candidate.name == family), None)
+        parameters = suggestion["parameters"]
+        suggestion["enqueued"] = False
+        suggestion["used"] = False
+        suggestion["skip_reason"] = ""
+        if model is None:
+            suggestion["skip_reason"] = "model family is not in this run's zoo"
+            continue
+        if not parameters:
+            suggestion["skip_reason"] = "no tuned parameters were stored"
+            continue
+        original_parameters = dict(parameters)
+        parameters = normalize_search_parameters(
+            family, model.estimator, parameters, snap=True
+        )
+        suggestion["parameters"] = parameters
+        if parameters != original_parameters:
+            suggestion["original_parameters"] = original_parameters
+        valid, reason = validate_warm_start_parameters(
+            family, model.estimator, parameters
+        )
+        if not valid:
+            suggestion["validation_error"] = reason
+            continue
+        warm_start_parameters[family] = [
+            {"suggestion_id": suggestion["suggestion_id"], "parameters": parameters}
+        ]
 
     defaults: dict[str, CVResult] = {}
-    for model in zoo if zoo is not None else model_zoo(task, seed, len(X)):
+    failures: dict[str, LeaderboardRow] = {}
+    for model in zoo_models:
         try:
             defaults[model.name] = cross_validate_model(model, data)
             progress(f"{model.name}: CV {metric.name} {defaults[model.name].mean:.4f}")
         except Exception as error:  # noqa: BLE001 - one broken model must not end the run
             message = f"{type(error).__name__}: {error}".splitlines()[0]
-            board.rows.append(LeaderboardRow(model.name, status="failed", error=message))
+            failures[model.name] = LeaderboardRow(model.name, status="failed", error=message)
             progress(f"{model.name}: FAILED ({message})")
+    defaults = {
+        model.name: defaults[model.name]
+        for model in original_zoo
+        if model.name in defaults
+    }
+    board.rows.extend(
+        failures[model.name] for model in original_zoo if model.name in failures
+    )
     if not defaults:
         raise RuntimeError("Every model failed:\n" + board.to_text())
 
@@ -205,10 +352,43 @@ def search_models(
     if max_trials > 0:
         top = ranked(defaults.values())[:tune_top]
         progress(f"Tuning {', '.join(r.model.name for r in top)}")
-        tuning = tune_models(top, data, max_trials, time_budget, seed)
+        tuning = tune_models(
+            top, data, max_trials, time_budget, seed,
+            warm_start_parameters={
+                result.model.name: warm_start_parameters[result.model.name]
+                for result in top if result.model.name in warm_start_parameters
+            },
+        )
     tuned = {t.model: t for t in tuning}
+    completed_warm_start_ids = {
+        trial["suggestion_id"]
+        for result in tuning for trial in result.warm_start_trials
+    }
+    tuned_models = {result.model for result in tuning}
+    for suggestion in suggestions:
+        suggestion["enqueued"] = (
+            suggestion["model_family"] in warm_start_parameters
+            and suggestion["model_family"] in tuned_models
+        )
+        suggestion["used"] = suggestion["suggestion_id"] in completed_warm_start_ids
+        if (
+            not suggestion["enqueued"]
+            and not suggestion["skip_reason"]
+            and "validation_error" not in suggestion
+        ):
+            suggestion["skip_reason"] = (
+                "model was not tuned (max_trials or tune_top may have excluded it)"
+            )
     final = {name: tuned[name].best if name in tuned else result
              for name, result in defaults.items()}
+    memory_models = [
+        {
+            "model_family": name,
+            "cv_score": result.mean,
+            "best_parameters": tuned[name].best_parameters if name in tuned else {},
+        }
+        for name, result in final.items()
+    ]
 
     for name, result in final.items():
         info = tuned.get(name)
@@ -236,7 +416,113 @@ def search_models(
         progress(note)
     next(r for r in board.rows if r.model == chosen_cv.model.name).selected = True
     board.tuning_summary = tuning_summary(tuning, max_trials, time_budget) + "\n" + note
-    return SearchResult(report, X, y, target_info, chosen, chosen_cv, board, tuning, note)
+    if warm_start:
+        candidates_text = ", ".join(
+            f"{item['dataset_hash']} (distance {item['distance']:.4f}, {item['status']})"
+            for item in warm_start_context["candidate_datasets"]
+        ) or "none"
+        used_text = ", ".join(
+            f"{item['model_family']} "
+            f"({'used' if item['used'] else 'not used' + (': ' + item['skip_reason'] if item['skip_reason'] else '')})"
+            for item in suggestions
+        ) or "none"
+        board.tuning_summary += (
+            f"\nWarm-start status: {warm_start_context['status']} "
+            f"(max distance {warm_start_context['max_distance']:g}, "
+            f"near-duplicate distance "
+            f"{warm_start_context['near_duplicate_distance']:g}; "
+            f"{warm_start_context['reference_count']} distinct references)"
+            f"{': ' + warm_start_context['skip_reason'] if warm_start_context['skip_reason'] else ''}.\n"
+            f"Warm-start candidates: {candidates_text}.\n"
+            f"Warm-start suggestions: {used_text}."
+        )
+    planner_details = autopilot_planner.disabled_planner_details(warm_start)
+    if planner:
+        starting_cv = chosen_cv
+        outcome = autopilot_planner.run_planner(
+            data,
+            chosen,
+            chosen_cv,
+            final,
+            _planner_leaderboard_summary(board),
+            suggestions if warm_start else [],
+            warm_start_enabled=warm_start,
+            iterations=planner_iterations,
+            time_budget=planner_time_budget,
+            improvement_margin=planner_improvement_margin,
+            allow_ensemble=ensemble,
+            seed=seed,
+            progress=progress,
+        )
+        chosen = outcome.models
+        chosen_cv = outcome.cv
+        planner_details = outcome.details
+        if outcome.details["improved"]:
+            for row in board.rows:
+                row.selected = False
+            planner_row = LeaderboardRow(
+                f"planner_iteration_{outcome.accepted_iteration}",
+                "planner",
+                cv_mean=chosen_cv.mean,
+                cv_std=chosen_cv.std,
+                default_cv_mean=starting_cv.mean,
+                cv_secondary=float(np.mean(chosen_cv.secondary)),
+                fit_seconds=chosen_cv.fit_seconds,
+                selected=True,
+            )
+            board.rows.append(planner_row)
+        attempt_lines = []
+        for attempt in planner_details["attempts"]:
+            action_text = json.dumps(
+                attempt["action"], ensure_ascii=False, sort_keys=True
+            ) if attempt["action"] is not None else "-"
+            score_text = (
+                "-"
+                if attempt["cv_score"] is None
+                else f"{attempt['cv_score']:.4f}"
+            )
+            attempt_lines.append(
+                f"  iter {attempt['iteration']} attempt {attempt['attempt']}"
+                f"{' (repair)' if attempt['repair'] else ''}: "
+                f"{attempt['hypothesis'] or '-'} | {action_text} | "
+                f"{attempt['status']} | CV {score_text} | "
+                f"accepted={attempt['accepted']} | {attempt['seconds']:.2f}s total "
+                f"({attempt['llm_seconds']:.3f}s LLM; cached={attempt['cached']}) | "
+                f"tokens={attempt['prompt_tokens']}/{attempt['completion_tokens']}"
+            )
+        reliability = planner_details["reliability"]
+        board.tuning_summary += (
+            f"\nPlanner status: {planner_details['status']}; improved on starting "
+            f"pipeline: {'yes' if planner_details['improved'] else 'no'} "
+            f"({planner_details['selection_metric']} {planner_details['starting_cv_score']:.4f}"
+            f" -> {planner_details['final_cv_score']:.4f})."
+            f"{' ' + planner_details['reason'] if planner_details['reason'] else ''}\n"
+            f"Planner reliability: invalid-action rate "
+            f"{reliability['invalid_action_rate']:.3f}, repair rate "
+            f"{reliability['repair_rate']:.3f}, no-op rate "
+            f"{reliability['no_op_rate']:.3f} "
+            f"({reliability['invalid_actions']}/{reliability['attempts']}, "
+            f"{reliability['repair_attempts']}/{reliability['attempts']}, "
+            f"{reliability['no_op_candidates']}/{reliability['attempts']}).\n"
+            + ("\n".join(attempt_lines) if attempt_lines else "  No planner attempts.")
+        )
+    return SearchResult(
+        report,
+        X,
+        y,
+        target_info,
+        chosen,
+        chosen_cv,
+        board,
+        tuning,
+        note,
+        meta_features,
+        memory_models,
+        retrieved_datasets,
+        suggestions,
+        warm_start_context,
+        planner_details,
+    )
 
 
 def score_on_test(pipeline: Pipeline, test: pd.DataFrame,
@@ -281,6 +567,21 @@ def run_automl(
     row = next(r for r in board.rows if r.selected)
     row.test_score, row.test_secondary = test_score, test_secondary
     metric, secondary = TASK_METRICS[table.task]
+    memory_run_id = autopilot_meta.save_autopilot_run(
+        search.meta_features, search.memory_models
+    )
+    planner_enabled = bool(search_options.get("planner", False))
+    recorded_search_options = {
+        key: value for key, value in search_options.items() if key != "zoo"
+    }
+    if not planner_enabled:
+        for key in (
+            "planner",
+            "planner_iterations",
+            "planner_time_budget",
+            "planner_improvement_margin",
+        ):
+            recorded_search_options.pop(key, None)
     details = {
         "target": table.target,
         "target_reason": table.detection.reason,
@@ -294,7 +595,7 @@ def run_automl(
         "columns_dropped": {c.name: c.reason for c in search.report.dropped()},
         "seed": seed,
         "test_size": test_size,
-        "search_options": {k: v for k, v in search_options.items() if k != "zoo"},
+        "search_options": recorded_search_options,
         "selection_metric": metric.name,
         "selected": row.model,
         "selected_parameters": {m.name: _changed_parameters(m) for m in search.chosen},
@@ -302,13 +603,23 @@ def run_automl(
         "test": {metric.name: test_score, secondary.name: test_secondary},
         "tuning": [{"model": t.model, "stopped_by": t.stopped_by, "trials": t.trials,
                     "failed_trials": t.failed_trials, "seconds": round(t.seconds, 2),
-                    "improved": t.improved, "best_parameters": t.best_parameters}
+                    "improved": t.improved, "best_parameters": t.best_parameters,
+                    "warm_start_count": t.warm_start_count,
+                    "warm_start_trials": t.warm_start_trials}
                    for t in search.tuning],
+        "autopilot_memory_run_id": memory_run_id,
+        "warm_start": {
+            "enabled": bool(search_options.get("warm_start", False)),
+            **search.warm_start_context,
+            "suggestions": search.warm_start_suggestions,
+        },
         "reproducible_from_seed": all(t.stopped_by == TRIAL_LIMIT for t in search.tuning),
         "ensemble": search.ensemble_note,
         "warnings": table.detection.warnings + search.report.warnings,
         "seconds": round(time.perf_counter() - start, 1),
     }
+    if planner_enabled:
+        details["planner"] = search.planner_details
     return AutoMLResult(pipeline, search, details)
 
 

@@ -8,10 +8,16 @@ import pytest
 from sklearn.base import clone
 
 from src.autopilot import tuning
-from src.autopilot.models import LARGE_TABLE_ROWS, cross_validate_model, model_zoo
+from src.autopilot.models import (
+    LARGE_TABLE_ROWS,
+    CVResult,
+    cross_validate_model,
+    model_zoo,
+)
 from src.autopilot.tuning import (
     TIME_BUDGET,
     TRIAL_LIMIT,
+    normalize_search_parameters,
     suggest_parameters,
     tune_model,
     tune_models,
@@ -66,6 +72,47 @@ def test_no_time_left_keeps_the_default():
     default = cross_validate_model(small_zoo("binary")[0], data)
     result = tune_model(default, data, 5, 0.0)
     assert result.best is default and result.trials == 0 and not result.improved
+
+
+def test_warm_start_values_are_snapped_before_optuna_enqueue(monkeypatch, caplog):
+    data = fold_data("binary")
+    model = small_zoo("binary")[1]
+    predictions = [np.zeros((2, 2)) for _ in range(3)]
+    default = CVResult(model, [0.5] * 3, [0.5] * 3, predictions, 0.01)
+    raw_parameters = {
+        "n_estimators": 900,
+        "min_samples_leaf": 0,
+        "max_features": "sqrt",
+        "class_weight": None,
+    }
+    snapped = normalize_search_parameters(
+        model.name, model.estimator, raw_parameters, snap=True
+    )
+    assert snapped["n_estimators"] == 500
+    assert snapped["min_samples_leaf"] == 1
+    assert tuning.validate_warm_start_parameters(
+        model.name, model.estimator, snapped
+    ) == (True, "")
+
+    def fast_cv(candidate, _data, before_fold=None):
+        return CVResult(candidate, [0.6] * 3, [0.6] * 3, predictions, 0.01)
+
+    monkeypatch.setattr(tuning, "cross_validate_model", fast_cv)
+    result = tune_model(
+        default,
+        data,
+        max_trials=0,
+        seconds=None,
+        warm_start_parameters=[
+            {"suggestion_id": "saved", "parameters": snapped}
+        ],
+    )
+
+    assert result.warm_start_trials[0]["trial_parameters"] == snapped
+    assert not any(
+        "out of the range of the distribution" in record.message
+        for record in caplog.records
+    )
 
 
 def test_failed_trials_are_counted_and_survived(monkeypatch):

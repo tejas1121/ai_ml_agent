@@ -43,6 +43,8 @@ class ChatProvider(Protocol):
         temperature: float,
         max_tokens: int,
         seed: int,
+        num_ctx: int | None = None,
+        format: dict[str, Any] | str | None = None,
     ) -> ProviderResponse: ...
 
 
@@ -60,20 +62,28 @@ class OllamaProvider:
         temperature: float,
         max_tokens: int,
         seed: int,
+        num_ctx: int | None = None,
+        format: dict[str, Any] | str | None = None,
     ) -> ProviderResponse:
+        options: dict[str, Any] = {
+            "temperature": temperature,
+            "num_predict": max_tokens,
+            "seed": seed,
+        }
+        if num_ctx is not None:
+            options["num_ctx"] = num_ctx
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "options": options,
+        }
+        if format is not None:
+            payload["format"] = format
         try:
             response = requests.post(
                 f"{self.base_url}/api/chat",
-                json={
-                    "model": self.model,
-                    "messages": messages,
-                    "stream": False,
-                    "options": {
-                        "temperature": temperature,
-                        "num_predict": max_tokens,
-                        "seed": seed,
-                    },
-                },
+                json=payload,
                 timeout=self.timeout,
             )
         except requests.exceptions.ConnectionError as error:
@@ -147,9 +157,27 @@ class LLMClient:
         temperature: float,
         max_tokens: int,
         seed: int,
+        num_ctx: int | None = None,
+        format: dict[str, Any] | str | None = None,
     ) -> str:
         cache_input = json.dumps(
-            [self.model, messages, temperature, max_tokens, seed],
+            [
+                self.model,
+                messages,
+                temperature,
+                max_tokens,
+                seed,
+                *(
+                    [{"num_ctx": num_ctx}]
+                    if num_ctx is not None
+                    else []
+                ),
+                *(
+                    [{"format": format}]
+                    if format is not None
+                    else []
+                ),
+            ],
             sort_keys=True,
             separators=(",", ":"),
             ensure_ascii=False,
@@ -205,11 +233,15 @@ class LLMClient:
         max_tokens: int = 1500,
         run_id: str | None = None,
         seed: int | None = None,
+        num_ctx: int | None = None,
+        format: dict[str, Any] | str | None = None,
     ) -> LLMResult:
+        if num_ctx is not None and (type(num_ctx) is not int or num_ctx < 1):
+            raise ValueError("num_ctx must be a positive integer or None.")
         call_seed = self.seed if seed is None else int(seed)
         self._cache_dir.mkdir(parents=True, exist_ok=True)
         cache_file = self._cache_dir / (
-            f"{self._cache_key(messages, temperature, max_tokens, call_seed)}.json"
+            f"{self._cache_key(messages, temperature, max_tokens, call_seed, num_ctx, format)}.json"
         )
         if cache_file.exists():
             cached_result = json.loads(cache_file.read_text(encoding="utf-8"))
@@ -231,9 +263,19 @@ class LLMClient:
 
         started = time.perf_counter()
         try:
-            provider_result = self._provider.chat(
-                messages, temperature, max_tokens, call_seed
-            )
+            if num_ctx is None and format is None:
+                provider_result = self._provider.chat(
+                    messages, temperature, max_tokens, call_seed
+                )
+            else:
+                provider_options: dict[str, Any] = {}
+                if num_ctx is not None:
+                    provider_options["num_ctx"] = num_ctx
+                if format is not None:
+                    provider_options["format"] = format
+                provider_result = self._provider.chat(
+                    messages, temperature, max_tokens, call_seed, **provider_options
+                )
         except Exception:
             self._log_call(0, 0, time.perf_counter() - started, False, run_id)
             raise

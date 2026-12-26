@@ -73,6 +73,13 @@ def small_forests(monkeypatch):
     monkeypatch.setattr(tuning, "suggest_parameters", capped)
 
 
+@pytest.fixture(autouse=True)
+def isolated_autopilot_memory(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        automl.autopilot_meta, "DEFAULT_MEMORY_DB", tmp_path / "autopilot_memory.db"
+    )
+
+
 def quick_run(df, target="target", **options):
     task = options.pop("zoo_task", "binary")
     return run_automl(df, target, **{"zoo": small_zoo(task), "folds": 3, "max_trials": 0, **options})

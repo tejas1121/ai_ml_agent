@@ -99,10 +99,11 @@ class ZooModel:
     name: str
     family: str  # "linear" or "tree"
     estimator: Any
+    feature_config: FeatureConfig | None = None
 
     @property
     def config(self) -> FeatureConfig:
-        return FeatureConfig.for_family(self.family)
+        return self.feature_config or FeatureConfig.for_family(self.family)
 
 
 def model_zoo(task: str, seed: int = 0, n_rows: int = 0) -> list[ZooModel]:

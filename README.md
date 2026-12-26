@@ -143,6 +143,44 @@ rows, and then uses the training part only: column checks, 5-fold CV of seven
 models, Optuna tuning of the best three, and an average of the top three if it
 is clearly better. The chosen model is scored once on the held-out rows.
 
+Add `--warm-start` to retrieve up to three similar prior AutoPilot training
+datasets, run their suggested model families first, and enqueue compatible
+saved tuning parameters before the normal Optuna trials. Every completed run
+is saved to the separate `results/demo/autopilot_memory.db`; the frozen Stage I
+memory database and results are not used or modified. Warm-start retrieval is
+off by default. Retrieved dataset hashes, distances, and suggestion usage are
+reported in the leaderboard and `run.json`.
+
+Warm start requires at least three distinct prior same-task datasets after
+excluding the current training data and near-duplicates. Training-data identity
+is canonicalized across column/row order and CSV, Excel, Parquet, and JSON
+numeric dtype differences. Datasets closer than
+`--warm-start-near-duplicate-distance` (default `0.05`) are reported as
+near-duplicates and do not count toward the minimum. Dataset row and column
+counts are log-transformed for similarity; datasets beyond
+`--warm-start-max-distance` (default `10`) are reported but not used. When
+memory is too small, the report includes candidate distances and explains why
+warm start was skipped.
+
+Add `--planner` to let the configured local LLM propose structured changes to
+the best tuned AutoPilot pipeline. Iteration 0 is that selected pipeline; each
+proposal is evaluated on the same training-only CV folds and is kept only when
+it improves the task's selection metric by the configured margin. The held-out
+test split is still scored once, after planning finishes. Actions can change a
+model or its parameters, adjust supported feature-engineering/encoding/scaling
+settings, try an ensemble, or modify one member of the current ensemble.
+Hyperparameter actions accept partial updates; omitted values retain the
+model's current tuned parameters or zoo defaults. Model
+responses use an action JSON schema and an 8192-token context window; seeded
+requests use the shared response cache. Repeated identical prompts reuse cached
+responses. If Ollama or its configured model is unavailable, the planner is
+skipped and the normal AutoPilot result is returned. Attempts, CV scores,
+outcomes, LLM/cache timings, token counts, and reliability rates are included
+in the leaderboard and `run.json`; warm-start suggestions are also included
+when `--warm-start` is enabled. Planning is off by default. Configure its budget
+with `--planner-iterations` (default 6), `--planner-time-budget` (default 900
+seconds; 0 means no limit), and `--planner-improvement-margin` (default 0.002).
+
 | task | selection metric | also reported |
 | --- | --- | --- |
 | binary | ROC-AUC | balanced accuracy |
