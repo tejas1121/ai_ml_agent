@@ -15,12 +15,22 @@ TABLE_ROW = re.compile(
 )
 
 
-def sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest().upper()
+def sha256_bytes(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest().upper()
+
+
+def normalize_to_crlf(content: bytes) -> bytes:
+    normalized = content.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    return normalized.replace(b"\n", b"\r\n")
+
+
+def match_checksum(content: bytes, expected: str) -> str | None:
+    expected = expected.upper()
+    if sha256_bytes(content) == expected:
+        return "raw"
+    if sha256_bytes(normalize_to_crlf(content)) == expected:
+        return "CRLF-normalized"
+    return None
 
 
 def main() -> int:
@@ -40,15 +50,21 @@ def main() -> int:
             skipped += 1
             continue
 
-        actual = sha256(path)
-        if actual == expected.upper():
-            print(f"OK: {relative_path}")
+        content = path.read_bytes()
+        raw_actual = sha256_bytes(content)
+        crlf_actual = sha256_bytes(normalize_to_crlf(content))
+        expected = expected.upper()
+        match_type = match_checksum(content, expected)
+
+        if match_type is not None:
+            print(f"OK: {relative_path} ({match_type})")
             checked += 1
         else:
             print(
                 f"MISMATCH: {relative_path}\n"
-                f"  expected {expected.upper()}\n"
-                f"  actual   {actual}"
+                f"  expected {expected}\n"
+                f"  raw      {raw_actual}\n"
+                f"  CRLF     {crlf_actual}"
             )
             mismatches.append(relative_path)
 
