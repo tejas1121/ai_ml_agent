@@ -312,6 +312,10 @@ function ResultsSection({
     results.planner && typeof results.planner === "object"
       ? (results.planner as Record<string, unknown>)
       : null;
+  const plannerReliability =
+    planner?.reliability && typeof planner.reliability === "object"
+      ? (planner.reliability as Record<string, unknown>)
+      : null;
   const warmStart =
     results.warm_start && typeof results.warm_start === "object"
       ? (results.warm_start as Record<string, unknown>)
@@ -652,6 +656,17 @@ function ResultsSection({
                     typeof planner.final_cv_score === "number" &&
                     ` · CV ${formatSigFigs(planner.starting_cv_score, 4)} → ${formatSigFigs(planner.final_cv_score, 4)}`}
                 </p>
+                {typeof planner.reason === "string" && planner.reason && (
+                  <p className="mt-1">Stop reason: {planner.reason}</p>
+                )}
+                {typeof plannerReliability?.duplicate_proposals === "number" &&
+                  typeof plannerReliability.duplicate_rate === "number" && (
+                    <p className="mt-1">
+                      Duplicates: {plannerReliability.duplicate_proposals} of{" "}
+                      {String(plannerReliability.attempts ?? 0)} (
+                      {Math.round(plannerReliability.duplicate_rate * 100)}%)
+                    </p>
+                  )}
               </div>
 
               {Array.isArray(planner.attempts) && planner.attempts.length > 0 ? (

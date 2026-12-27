@@ -289,7 +289,73 @@ describe("JobPage", () => {
     expect(screen.getByText(/Accepted: yes/i)).toBeInTheDocument();
     expect(screen.getByText("LLM-written report")).toBeInTheDocument();
     expect(screen.getByText(/Fell back to the template/i)).toBeInTheDocument();
+    // This run was saved without a stop reason or duplicate counts.
+    expect(screen.queryByText(/Stop reason:/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Duplicates:/)).not.toBeInTheDocument();
   });
+
+  it.each([
+    {
+      status: "stopped",
+      reason: "Planner stopped after 3 duplicate proposals.",
+      reliability: { attempts: 4, duplicate_proposals: 3, duplicate_rate: 0.75 },
+      duplicates: "Duplicates: 3 of 4 (75%)",
+    },
+    {
+      status: "exhausted",
+      reason:
+        "Planner stopped because no untried settings remain for any model family.",
+      reliability: { attempts: 0, duplicate_proposals: 0, duplicate_rate: 0 },
+      duplicates: "Duplicates: 0 of 0 (0%)",
+    },
+  ])(
+    "shows the stop reason and duplicate total when the planner is $status",
+    async ({ status, reason, reliability, duplicates }) => {
+      server.use(
+        http.get(`${API}/api/jobs/${JOB_ID}`, () =>
+          HttpResponse.json({
+            ...baseJob,
+            options: { ...baseJob.options, planner: true },
+          }),
+        ),
+        http.get(`${API}/api/jobs/${JOB_ID}/results`, () =>
+          HttpResponse.json({
+            job_id: JOB_ID,
+            source_file_name: "agent.csv",
+            target: "target",
+            task: "binary",
+            selected: "extra_trees",
+            metrics: {
+              selection_metric: "roc_auc",
+              cv: { roc_auc: 0.75 },
+              test: { roc_auc: 0.72 },
+            },
+            reliability: { near_chance: false, message: null },
+            leaderboard: [],
+            tuning: [],
+            ensemble: "Ensemble: not used.",
+            explanations: null,
+            warnings: [],
+            dropped_columns: {},
+            planner: {
+              enabled: true,
+              status,
+              reason,
+              improved: false,
+              attempts: [],
+              reliability,
+            },
+          }),
+        ),
+      );
+
+      renderJobPage();
+
+      expect(await screen.findByText(`Stop reason: ${reason}`)).toBeInTheDocument();
+      expect(screen.getByText(new RegExp(`Status: ${status}`))).toBeInTheDocument();
+      expect(screen.getByText(duplicates)).toBeInTheDocument();
+    },
+  );
 
   it("shows near-chance warning from backend reliability field and no-reliable-feature-effects message", async () => {
     server.use(
