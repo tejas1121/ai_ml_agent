@@ -856,3 +856,40 @@ def test_one_port_serving_frontend_dist(tmp_path):
         redoc_res = client.get("/redoc")
         assert redoc_res.status_code == 200
         assert "redoc" in redoc_res.text.lower()
+
+
+def test_process_pool_uses_spawn_context(tmp_path, monkeypatch):
+    settings = _make_settings(tmp_path, in_process=False)
+    captured_kwargs: list[dict[str, object]] = []
+
+    class _DummyExecutor:
+        def __init__(self):
+            self._broken = False
+
+        def submit(self, _fn, *_args):
+            future: Future[None] = Future()
+            future.set_result(None)
+            return future
+
+        def shutdown(self, **_kwargs):
+            return None
+
+    def _factory(*_args, **kwargs):
+        captured_kwargs.append(kwargs)
+        return _DummyExecutor()
+
+    monkeypatch.setattr("src.autopilot.api.app.ProcessPoolExecutor", _factory)
+
+    with TestClient(create_app(settings)) as client:
+        upload = client.post(
+            "/api/datasets",
+            files={"file": ("spawn.csv", _classification_csv(40), "text/csv")},
+        )
+        dataset_id = upload.json()["dataset_id"]
+        res = client.post("/api/jobs", json={"dataset_id": dataset_id, "max_trials": 1})
+        assert res.status_code == 202
+
+    assert len(captured_kwargs) == 1
+    mp_context = captured_kwargs[0].get("mp_context")
+    assert mp_context is not None
+    assert mp_context.get_start_method() == "spawn"

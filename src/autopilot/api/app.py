@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import multiprocessing
 import platform
 import threading
 import uuid
@@ -244,7 +245,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     state: dict[str, Any] = {"executor": None, "shutting_down": False}
 
     def _new_executor() -> ProcessPoolExecutor:
-        return ProcessPoolExecutor(max_workers=cfg.max_workers)
+        return ProcessPoolExecutor(
+            max_workers=cfg.max_workers,
+            mp_context=multiprocessing.get_context("spawn"),
+        )
 
     def _get_executor() -> ProcessPoolExecutor:
         with pool_lock:

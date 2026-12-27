@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 import tempfile
 import time
@@ -126,9 +127,11 @@ def _load_settings() -> dict[str, Any]:
     provider_name = settings.get("provider", "ollama")
     if provider_name != "ollama":
         raise ValueError(f"Unsupported LLM provider configured: {provider_name!r}.")
+    env_url = os.environ.get("AUTOPILOT_OLLAMA_URL", "").strip()
+    base_url = env_url or str(settings.get("base_url", "http://localhost:11434"))
     return {
         "model": str(settings.get("model", "qwen2.5-coder:7b")),
-        "base_url": str(settings.get("base_url", "http://localhost:11434")),
+        "base_url": base_url,
         "timeout": float(settings.get("timeout", 600)),
         "seed": int(settings.get("seed", 0)),
     }

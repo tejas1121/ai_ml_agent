@@ -3,6 +3,8 @@ pandas
 numpy
 scikit-learn
 xgboost-cpu
+lightgbm==4.7.0
+catboost==1.2.10
 autogluon.tabular
 mlflow
 pyyaml
