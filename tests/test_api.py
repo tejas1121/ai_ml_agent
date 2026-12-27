@@ -243,6 +243,151 @@ def test_results_reliability_and_jobs_list_main_metric(tmp_path):
         assert "close to chance" in results["reliability"]["message"]
 
 
+def test_results_include_planner_warm_start_and_llm_report_status(tmp_path):
+    settings = _make_settings(tmp_path)
+    init_db(settings.db_path)
+    ds_id = "55555555-5555-4555-8555-555555555555"
+    job_id = "66666666-6666-4666-8666-666666666666"
+    out_dir = settings.results_dir / job_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    create_dataset(
+        settings.db_path,
+        dataset_id=ds_id,
+        filename="agent.csv",
+        stored_path=settings.upload_dir / f"{ds_id}.csv",
+        extension=".csv",
+        size_bytes=10,
+        columns=["x", "target"],
+    )
+    create_job(
+        settings.db_path,
+        job_id=job_id,
+        dataset_id=ds_id,
+        source_file_name="agent.csv",
+        options={"max_trials": 1, "planner": True, "warm_start": True, "llm_report": True},
+        output_dir=out_dir,
+    )
+    from src.autopilot.api.store import update_job, utc_now
+
+    update_job(settings.db_path, job_id, status="succeeded", finished_utc=utc_now())
+    run_payload = {
+        "source_file_name": "agent.csv",
+        "target": "target",
+        "task": "binary",
+        "selected": "ridge",
+        "selection_metric": "roc_auc",
+        "cv": {"roc_auc": 0.75, "std": 0.03, "balanced_accuracy": 0.70},
+        "test": {"roc_auc": 0.72, "balanced_accuracy": 0.68},
+        "tuning": [],
+        "warnings": [],
+        "columns_dropped": {},
+        "planner": {
+            "enabled": True,
+            "status": "completed",
+            "improved": True,
+            "starting_cv_score": 0.75,
+            "final_cv_score": 0.77,
+            "selection_metric": "roc_auc",
+            "attempts": [
+                {
+                    "iteration": 1,
+                    "proposal": {"action": "change_model", "model": "extra_trees"},
+                    "action": {"action": "change_model", "model": "extra_trees"},
+                    "cv_score": 0.77,
+                    "accepted": True,
+                    "status": "accepted",
+                }
+            ],
+        },
+        "warm_start": {
+            "enabled": True,
+            "status": "ready",
+            "reference_count": 3,
+            "retrieved_datasets": [{"dataset_hash": "abc", "distance": 1.2}],
+            "skip_reason": "",
+        },
+    }
+    (out_dir / "run.json").write_text(json.dumps(run_payload), encoding="utf-8")
+    (out_dir / "report_status.json").write_text(
+        json.dumps(
+            {
+                "requested": True,
+                "used": False,
+                "fallback_reason": (
+                    "The AI-written summary was not used because it contained a number "
+                    "that could not be verified against the results."
+                ),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with TestClient(create_app(settings)) as client:
+        results = client.get(f"/api/jobs/{job_id}/results").json()
+
+    assert results["planner"]["status"] == "completed"
+    assert results["planner"]["improved"] is True
+    assert results["planner"]["attempts"][0]["accepted"] is True
+    assert results["warm_start"]["status"] == "ready"
+    assert results["warm_start"]["retrieved_datasets"][0]["distance"] == 1.2
+    assert results["llm_report"]["requested"] is True
+    assert results["llm_report"]["used"] is False
+    assert "could not be verified" in results["llm_report"]["fallback_reason"]
+
+
+def test_results_llm_report_is_null_without_report_status(tmp_path):
+    settings = _make_settings(tmp_path)
+    init_db(settings.db_path)
+    ds_id = "77777777-7777-4777-8777-777777777777"
+    job_id = "88888888-8888-4888-8888-888888888888"
+    out_dir = settings.results_dir / job_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    create_dataset(
+        settings.db_path,
+        dataset_id=ds_id,
+        filename="older.csv",
+        stored_path=settings.upload_dir / f"{ds_id}.csv",
+        extension=".csv",
+        size_bytes=10,
+        columns=["x", "target"],
+    )
+    create_job(
+        settings.db_path,
+        job_id=job_id,
+        dataset_id=ds_id,
+        source_file_name="older.csv",
+        options={"max_trials": 1},
+        output_dir=out_dir,
+    )
+    from src.autopilot.api.store import update_job, utc_now
+
+    update_job(settings.db_path, job_id, status="succeeded", finished_utc=utc_now())
+    (out_dir / "run.json").write_text(
+        json.dumps(
+            {
+                "source_file_name": "older.csv",
+                "target": "target",
+                "task": "binary",
+                "selected": "ridge",
+                "selection_metric": "roc_auc",
+                "cv": {"roc_auc": 0.7},
+                "test": {"roc_auc": 0.68},
+                "tuning": [],
+                "warnings": [],
+                "columns_dropped": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with TestClient(create_app(settings)) as client:
+        results = client.get(f"/api/jobs/{job_id}/results").json()
+
+    assert results["llm_report"] is None
+    assert results["planner"] is None
+    assert results["warm_start"] is None
+
+
 def test_done_callback_handles_keyboard_interrupt_as_interrupted(tmp_path, monkeypatch):
     settings = _make_settings(tmp_path, in_process=False)
 

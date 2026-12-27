@@ -332,6 +332,18 @@ export interface components {
             seconds?: number | null;
             /** Reproducible From Seed */
             reproducible_from_seed?: boolean | null;
+            /** Planner */
+            planner?: {
+                [key: string]: unknown;
+            } | null;
+            /** Warm Start */
+            warm_start?: {
+                [key: string]: unknown;
+            } | null;
+            /** Llm Report */
+            llm_report?: {
+                [key: string]: unknown;
+            } | null;
         };
         /** MainMetric */
         MainMetric: {

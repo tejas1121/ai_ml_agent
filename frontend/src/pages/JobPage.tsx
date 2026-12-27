@@ -200,6 +200,22 @@ function ResultsSection({
 
   const droppedEntries = Object.entries(results.dropped_columns ?? {});
   const chartHeight = Math.max(180, reliableFeatures.length * 32 + 40);
+  const planner =
+    results.planner && typeof results.planner === "object"
+      ? (results.planner as Record<string, unknown>)
+      : null;
+  const warmStart =
+    results.warm_start && typeof results.warm_start === "object"
+      ? (results.warm_start as Record<string, unknown>)
+      : null;
+  const llmReport =
+    results.llm_report && typeof results.llm_report === "object"
+      ? (results.llm_report as Record<string, unknown>)
+      : null;
+  const showAiAgent =
+    Boolean(planner?.enabled) ||
+    Boolean(warmStart?.enabled) ||
+    Boolean(llmReport?.requested);
 
   return (
     <div className="space-y-6">
@@ -471,6 +487,114 @@ function ResultsSection({
           )}
         </section>
       </div>
+
+      {showAiAgent && (
+        <section
+          aria-labelledby="ai-agent-heading"
+          className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6"
+        >
+          <h2
+            id="ai-agent-heading"
+            className="text-base font-semibold text-slate-900"
+          >
+            Planner / AI agent
+          </h2>
+
+          {warmStart?.enabled === true && (
+            <div className="mt-3 rounded-lg border border-slate-100 bg-slate-50 p-3 text-sm text-slate-700">
+              <p className="font-medium text-slate-900">Warm start</p>
+              <p className="mt-1">
+                Status: {String(warmStart.status ?? "Not recorded")}
+                {typeof warmStart.reference_count === "number" &&
+                  ` · ${String(warmStart.reference_count)} reference datasets`}
+              </p>
+              {typeof warmStart.skip_reason === "string" && warmStart.skip_reason && (
+                <p className="mt-1 text-xs text-slate-600">{warmStart.skip_reason}</p>
+              )}
+            </div>
+          )}
+
+          {planner?.enabled === true && (
+            <div className="mt-3 space-y-3">
+              <div className="rounded-lg border border-slate-100 bg-slate-50 p-3 text-sm text-slate-700">
+                <p className="font-medium text-slate-900">Planner</p>
+                <p className="mt-1">
+                  Status: {String(planner.status ?? "Not recorded")} · Improved:{" "}
+                  {typeof planner.improved === "boolean"
+                    ? planner.improved
+                      ? "yes"
+                      : "no"
+                    : "not recorded"}
+                  {typeof planner.starting_cv_score === "number" &&
+                    typeof planner.final_cv_score === "number" &&
+                    ` · CV ${formatSigFigs(planner.starting_cv_score, 4)} → ${formatSigFigs(planner.final_cv_score, 4)}`}
+                </p>
+              </div>
+
+              {Array.isArray(planner.attempts) && planner.attempts.length > 0 ? (
+                <ol className="space-y-2 text-sm text-slate-700">
+                  {planner.attempts.map((attempt, index) => {
+                    const proposal =
+                      attempt && typeof attempt === "object"
+                        ? (attempt as Record<string, unknown>)
+                        : {};
+                    const action = proposal.proposal ?? proposal.action;
+                    return (
+                      <li
+                        key={`${String(proposal.iteration ?? index)}-${index}`}
+                        className="rounded-lg border border-slate-100 p-3"
+                      >
+                        <p className="font-medium text-slate-900">
+                          Iteration {String(proposal.iteration ?? index + 1)}
+                        </p>
+                        {typeof proposal.hypothesis === "string" &&
+                          proposal.hypothesis && (
+                            <p className="mt-1 text-xs text-slate-600">
+                              {proposal.hypothesis}
+                            </p>
+                          )}
+                        {action != null && (
+                          <p className="mt-1 break-words text-xs text-slate-600">
+                            Proposal: {JSON.stringify(action)}
+                          </p>
+                        )}
+                        <p className="mt-1 text-xs text-slate-600">
+                          CV: {proposal.cv_score == null
+                            ? "—"
+                            : typeof proposal.cv_score === "number"
+                              ? formatSigFigs(proposal.cv_score, 4)
+                              : String(proposal.cv_score)}
+                          {" · "}
+                          Status: {String(proposal.status ?? "—")}
+                          {" · "}
+                          Accepted: {proposal.accepted === true ? "yes" : "no"}
+                        </p>
+                      </li>
+                    );
+                  })}
+                </ol>
+              ) : (
+                <p className="text-sm text-slate-500">No planner iterations recorded.</p>
+              )}
+            </div>
+          )}
+
+          {llmReport?.requested === true && (
+            <div className="mt-3 rounded-lg border border-slate-100 bg-slate-50 p-3 text-sm text-slate-700">
+              <p className="font-medium text-slate-900">LLM-written report</p>
+              {llmReport.used === true ? (
+                <p className="mt-1">Used for the report summary and limitations.</p>
+              ) : (
+                <p className="mt-1">
+                  Fell back to the template.
+                  {typeof llmReport.fallback_reason === "string" &&
+                    llmReport.fallback_reason && ` ${llmReport.fallback_reason}`}
+                </p>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       {results.warnings.length > 0 && (
         <section

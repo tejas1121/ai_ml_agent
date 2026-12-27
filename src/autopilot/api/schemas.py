@@ -98,3 +98,6 @@ class JobResultsResponse(BaseModel):
     test_rows: int | None = None
     seconds: float | None = None
     reproducible_from_seed: bool | None = None
+    planner: dict[str, Any] | None = None
+    warm_start: dict[str, Any] | None = None
+    llm_report: dict[str, Any] | None = None

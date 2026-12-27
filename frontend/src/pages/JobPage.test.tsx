@@ -201,6 +201,84 @@ describe("JobPage", () => {
     );
   });
 
+  it("shows planner, warm-start, and LLM report details only for enabled options", async () => {
+    server.use(
+      http.get(`${API}/api/jobs/${JOB_ID}`, () =>
+        HttpResponse.json({
+          ...baseJob,
+          options: {
+            ...baseJob.options,
+            warm_start: true,
+            planner: true,
+            llm_report: true,
+          },
+        }),
+      ),
+      http.get(`${API}/api/jobs/${JOB_ID}/results`, () =>
+        HttpResponse.json({
+          job_id: JOB_ID,
+          source_file_name: "agent.csv",
+          target: "target",
+          task: "binary",
+          selected: "extra_trees",
+          metrics: {
+            selection_metric: "roc_auc",
+            cv: { roc_auc: 0.75 },
+            test: { roc_auc: 0.72 },
+          },
+          reliability: { near_chance: false, message: null },
+          leaderboard: [],
+          tuning: [],
+          ensemble: "Ensemble: not used.",
+          explanations: null,
+          warnings: [],
+          dropped_columns: {},
+          warm_start: {
+            enabled: true,
+            status: "ready",
+            reference_count: 3,
+            skip_reason: "",
+          },
+          planner: {
+            enabled: true,
+            status: "completed",
+            improved: true,
+            starting_cv_score: 0.75,
+            final_cv_score: 0.77,
+            attempts: [
+              {
+                iteration: 1,
+                hypothesis: "Try a deeper forest.",
+                proposal: { n_estimators: 300 },
+                cv_score: 0.77,
+                status: "accepted",
+                accepted: true,
+              },
+            ],
+          },
+          llm_report: {
+            requested: true,
+            used: false,
+            fallback_reason:
+              "The AI-written summary was not used because it contained a number that could not be verified against the results.",
+          },
+        }),
+      ),
+    );
+
+    renderJobPage();
+
+    expect(await screen.findByRole("heading", { name: "Planner / AI agent" }))
+      .toBeInTheDocument();
+    expect(screen.getByText(/Status: ready/i)).toBeInTheDocument();
+    expect(screen.getByText(/Improved: yes/i)).toBeInTheDocument();
+    expect(screen.getByText("Iteration 1")).toBeInTheDocument();
+    expect(screen.getByText("Try a deeper forest.")).toBeInTheDocument();
+    expect(screen.getByText(/Accepted: yes/i)).toBeInTheDocument();
+    expect(screen.getByText("LLM-written report")).toBeInTheDocument();
+    expect(screen.getByText(/Fell back to the template/i)).toBeInTheDocument();
+  });
+
   it("shows near-chance warning from backend reliability field and no-reliable-feature-effects message", async () => {
     server.use(
       http.get(`${API}/api/jobs/${JOB_ID}`, () =>
@@ -255,5 +333,8 @@ describe("JobPage", () => {
         "No reliable feature effects were identified on validation folds.",
       ),
     ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { name: "Planner / AI agent" }),
+    ).not.toBeInTheDocument();
   });
 });

@@ -538,7 +538,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "test_rows": run_data.get("test_rows"),
             "seconds": run_data.get("seconds"),
             "reproducible_from_seed": run_data.get("reproducible_from_seed"),
+            "planner": (
+                run_data.get("planner")
+                if isinstance(run_data.get("planner"), dict)
+                else None
+            ),
+            "warm_start": (
+                run_data.get("warm_start")
+                if isinstance(run_data.get("warm_start"), dict)
+                else None
+            ),
+            "llm_report": None,
         }
+        report_status_path = ensure_within(
+            out_dir / "report_status.json", cfg.results_dir
+        )
+        if report_status_path.is_file():
+            try:
+                report_status = _read_json_file(report_status_path)
+                if (
+                    isinstance(report_status, dict)
+                    and "requested" in report_status
+                    and "used" in report_status
+                ):
+                    payload["llm_report"] = sanitize_json_value(
+                        {
+                            "requested": bool(report_status.get("requested")),
+                            "used": bool(report_status.get("used")),
+                            "fallback_reason": report_status.get("fallback_reason"),
+                        }
+                    )
+            except (OSError, json.JSONDecodeError, ValueError):
+                payload["llm_report"] = None
         return JobResultsResponse(**sanitize_json_value(payload))
 
     @app.get("/api/jobs/{job_id}/report")

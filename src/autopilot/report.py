@@ -889,6 +889,27 @@ def build_report(
         ),
         encoding="utf-8",
     )
+    llm_used = bool(llm_report and llm_status.startswith("LLM rewrite applied"))
+    fallback_reason = None
+    if llm_report and not llm_used:
+        fallback_reason = (
+            llm_status
+            if llm_status.startswith("The AI-written summary")
+            else "The AI-written summary was unavailable; the template wording is shown instead."
+        )
+    status_path = run_dir / "report_status.json"
+    status_path.write_text(
+        json.dumps(
+            {
+                "requested": bool(llm_report),
+                "used": llm_used,
+                "fallback_reason": fallback_reason,
+            },
+            indent=2,
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
     return output
 
 
