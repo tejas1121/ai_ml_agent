@@ -383,6 +383,23 @@ function ResultsSection({
                 </>
               )}
             </p>
+            {(results.mlflow_run_id || results.mlflow_model_version) && (
+              <p className="mt-2 text-xs text-slate-500">
+                MLflow:{" "}
+                {results.mlflow_run_id && (
+                  <span className="font-medium text-slate-800">
+                    run {results.mlflow_run_id}
+                  </span>
+                )}
+                {results.mlflow_run_id && results.mlflow_model_version && " · "}
+                {results.mlflow_model_version && (
+                  <span className="font-medium text-slate-800">
+                    {results.mlflow_model_name ?? "registered model"} v
+                    {results.mlflow_model_version}
+                  </span>
+                )}
+              </p>
+            )}
           </div>
           <div className="flex flex-wrap gap-2">
             <a

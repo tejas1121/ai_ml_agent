@@ -101,3 +101,6 @@ class JobResultsResponse(BaseModel):
     planner: dict[str, Any] | None = None
     warm_start: dict[str, Any] | None = None
     llm_report: dict[str, Any] | None = None
+    mlflow_run_id: str | None = None
+    mlflow_model_name: str | None = None
+    mlflow_model_version: str | None = None

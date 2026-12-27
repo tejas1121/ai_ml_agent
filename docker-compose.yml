@@ -5,6 +5,7 @@ services:
       - "8000:8000"
     environment:
       AUTOPILOT_OLLAMA_URL: ${AUTOPILOT_OLLAMA_URL:-http://host.docker.internal:11434}
+      AUTOPILOT_MLFLOW_TRACKING_URI: ${AUTOPILOT_MLFLOW_TRACKING_URI:-sqlite:///app/runtime/mlflow.db}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -20,6 +21,27 @@ services:
       - "11434:11434"
     volumes:
       - tabagent_ollama:/root/.ollama
+    restart: unless-stopped
+
+  mlflow:
+    image: mlflow/mlflow:3.17.1
+    profiles:
+      - mlflow
+    command:
+      - mlflow
+      - server
+      - --backend-store-uri
+      - sqlite:///app/runtime/mlflow.db
+      - --default-artifact-root
+      - /app/runtime/mlartifacts
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+    ports:
+      - "5000:5000"
+    volumes:
+      - tabagent_runtime:/app/runtime
     restart: unless-stopped
 
 volumes:

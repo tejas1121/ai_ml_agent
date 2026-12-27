@@ -344,6 +344,12 @@ export interface components {
             llm_report?: {
                 [key: string]: unknown;
             } | null;
+            /** Mlflow Run Id */
+            mlflow_run_id?: string | null;
+            /** Mlflow Model Name */
+            mlflow_model_name?: string | null;
+            /** Mlflow Model Version */
+            mlflow_model_version?: string | null;
         };
         /** MainMetric */
         MainMetric: {

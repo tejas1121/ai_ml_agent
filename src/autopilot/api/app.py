@@ -553,7 +553,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 else None
             ),
             "llm_report": None,
+            "mlflow_run_id": None,
+            "mlflow_model_name": None,
+            "mlflow_model_version": None,
         }
+        mlflow_status_path = ensure_within(out_dir / "mlflow.json", cfg.results_dir)
+        if mlflow_status_path.is_file():
+            try:
+                mlflow_status = _read_json_file(mlflow_status_path)
+                if isinstance(mlflow_status, dict):
+                    payload["mlflow_run_id"] = mlflow_status.get("run_id")
+                    payload["mlflow_model_name"] = mlflow_status.get("registered_model_name")
+                    payload["mlflow_model_version"] = mlflow_status.get(
+                        "registered_model_version"
+                    )
+            except (OSError, json.JSONDecodeError, ValueError):
+                pass
         report_status_path = ensure_within(
             out_dir / "report_status.json", cfg.results_dir
         )
