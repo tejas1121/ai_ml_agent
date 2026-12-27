@@ -443,10 +443,7 @@ describe("JobPage", () => {
         }),
       ),
       http.post(`${API}/api/jobs/${JOB_ID}/predict`, () =>
-        new HttpResponse(csvPayload, {
-          status: 200,
-          headers: { "Content-Type": "text/csv" },
-        }),
+        HttpResponse.text(csvPayload, { headers: { "Content-Type": "text/csv" } }),
       ),
     );
 
