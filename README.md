@@ -571,3 +571,29 @@ after changing backend schemas (with the backend running):
 cd frontend
 npm run gen:api
 ```
+
+### Run the app on one port
+
+Build the React frontend once, then let FastAPI serve both the UI and `/api` on
+port `8000` (same-origin, no CORS needed):
+
+```powershell
+cd frontend
+npm run build
+cd ..
+.\.venv\Scripts\python.exe -m uvicorn src.autopilot.api.app:app --host 127.0.0.1 --port 8000
+```
+
+Open `http://127.0.0.1:8000`. API docs remain at `http://127.0.0.1:8000/docs`.
+
+### Share with teammates over Tailscale
+
+Bind the single-port server to all interfaces so teammates on your Tailnet can
+reach it via your Tailscale `100.x.y.z` IPv4 address:
+
+```powershell
+.\.venv\Scripts\python.exe -m uvicorn src.autopilot.api.app:app --host 0.0.0.0 --port 8000
+```
+
+Teammates can then open `http://100.x.y.z:8000` (replace `100.x.y.z` with the
+output of `tailscale ip -4`).

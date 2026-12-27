@@ -774,3 +774,66 @@ def test_sanitize_json_value_converts_non_finite_to_none():
     )
     assert cleaned == {"a": None, "b": None, "c": [None, 1.25], "ok": True}
     assert math.isfinite(cleaned["c"][1])
+
+
+def test_one_port_serving_frontend_dist(tmp_path):
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text(
+        "<!doctype html><html><body>AutoPilot SPA</body></html>",
+        encoding="utf-8",
+    )
+    (dist / "assets" / "app.js").write_text("console.log('ok');", encoding="utf-8")
+
+    settings = Settings(
+        upload_dir=tmp_path / "uploads",
+        results_dir=tmp_path / "results" / "demo" / "api",
+        db_path=tmp_path / "api.db",
+        max_upload_mb=5.0,
+        max_workers=1,
+        ollama_url="http://127.0.0.1:19999",
+        cors_origins=["http://localhost:5173"],
+        in_process=True,
+        frontend_dist_dir=dist,
+        project_root=tmp_path,
+    )
+
+    with TestClient(create_app(settings)) as client:
+        root_res = client.get("/")
+        assert root_res.status_code == 200
+        assert "AutoPilot SPA" in root_res.text
+
+        runs_res = client.get("/runs")
+        assert runs_res.status_code == 200
+        assert "AutoPilot SPA" in runs_res.text
+
+        job_res = client.get("/jobs/22222222-2222-4222-8222-222222222222")
+        assert job_res.status_code == 200
+        assert "AutoPilot SPA" in job_res.text
+
+        asset_res = client.get("/assets/app.js")
+        assert asset_res.status_code == 200
+        assert "console.log('ok');" in asset_res.text
+
+        missing_asset = client.get("/assets/missing.js")
+        assert missing_asset.status_code == 404
+        assert "AutoPilot SPA" not in missing_asset.text
+
+        health_res = client.get("/api/health")
+        assert health_res.status_code == 200
+        assert health_res.json()["status"] == "ok"
+
+        api_404 = client.get("/api/does-not-exist")
+        assert api_404.status_code == 404
+
+        openapi_res = client.get("/openapi.json")
+        assert openapi_res.status_code == 200
+        assert "paths" in openapi_res.json()
+
+        docs_res = client.get("/docs")
+        assert docs_res.status_code == 200
+        assert "swagger-ui" in docs_res.text.lower()
+
+        redoc_res = client.get("/redoc")
+        assert redoc_res.status_code == 200
+        assert "redoc" in redoc_res.text.lower()

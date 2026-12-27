@@ -31,6 +31,7 @@ class Settings(BaseSettings):
         default_factory=lambda: ["http://localhost:5173"]
     )
     in_process: bool = False
+    frontend_dist_dir: Path = PROJECT_ROOT / "frontend" / "dist"
     project_root: Path = PROJECT_ROOT
 
     @field_validator("cors_origins", mode="before")
@@ -55,7 +56,7 @@ class Settings(BaseSettings):
     def _normalize_ollama_url(cls, value: str) -> str:
         return value.strip().rstrip("/")
 
-    @field_validator("upload_dir", "results_dir", "db_path", mode="after")
+    @field_validator("upload_dir", "results_dir", "db_path", "frontend_dist_dir", mode="after")
     @classmethod
     def _resolve_path(cls, value: Path) -> Path:
         if not value.is_absolute():

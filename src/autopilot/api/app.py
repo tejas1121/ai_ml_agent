@@ -656,6 +656,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             },
         )
 
+    dist_dir = cfg.frontend_dist_dir.resolve()
+    index_file = dist_dir / "index.html"
+    if dist_dir.is_dir() and index_file.is_file():
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        def serve_spa(full_path: str) -> FileResponse:
+            clean_path = full_path.lstrip("/")
+            if (
+                clean_path == "api"
+                or clean_path.startswith("api/")
+                or clean_path in {"docs", "docs/", "redoc", "redoc/", "openapi.json"}
+                or clean_path.startswith("docs/")
+                or clean_path.startswith("redoc/")
+            ):
+                raise HTTPException(status_code=404, detail="Not found.")
+
+            if clean_path:
+                candidate = ensure_within(dist_dir / clean_path, dist_dir)
+                if candidate.is_file():
+                    return FileResponse(candidate)
+                if clean_path.startswith("assets/") or Path(clean_path).suffix:
+                    raise HTTPException(status_code=404, detail="Asset not found.")
+
+            return FileResponse(index_file, media_type="text/html; charset=utf-8")
+
     return app
 
 

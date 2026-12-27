@@ -8,8 +8,13 @@ export type JobResponse = components["schemas"]["JobResponse"];
 export type JobResultsResponse = components["schemas"]["JobResultsResponse"];
 export type TaskLiteral = NonNullable<JobCreateRequest["task"]>;
 
+const configuredApiUrl = import.meta.env.VITE_API_URL?.trim();
 export const API_BASE_URL = (
-  import.meta.env.VITE_API_URL?.trim() || "http://127.0.0.1:8000"
+  configuredApiUrl !== undefined && configuredApiUrl !== ""
+    ? configuredApiUrl
+    : import.meta.env.DEV
+      ? "http://127.0.0.1:8000"
+      : ""
 ).replace(/\/+$/, "");
 
 export class ApiError extends Error {
