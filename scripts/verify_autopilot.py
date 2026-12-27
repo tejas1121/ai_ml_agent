@@ -143,10 +143,36 @@ def _format_frame() -> pd.DataFrame:
     )
 
 
+def _write_text_if_changed(path: Path, content: str) -> None:
+    normalized = content.replace("\r\n", "\n")
+    if path.is_file() and path.read_text(encoding="utf-8").replace("\r\n", "\n") == normalized:
+        return
+    path.write_text(normalized, encoding="utf-8", newline="\n")
+
+
+def _write_frame_if_changed(path: Path, frame: pd.DataFrame, fmt: str) -> None:
+    if path.is_file():
+        try:
+            if fmt == "excel":
+                existing = pd.read_excel(path)
+            elif fmt == "parquet":
+                existing = pd.read_parquet(path)
+            else:
+                raise ValueError(f"Unsupported frame format: {fmt}")
+            pd.testing.assert_frame_equal(existing, frame, check_dtype=False)
+            return
+        except Exception:  # noqa: BLE001 - rewrite corrupt or changed fixtures
+            pass
+    if fmt == "excel":
+        frame.to_excel(path, index=False)
+    elif fmt == "parquet":
+        frame.to_parquet(path, index=False)
+
+
 def _generate_upload_fixtures() -> dict[str, Path]:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     messy_path = DATA_DIR / "messy_synthetic.csv"
-    _messy_frame().to_csv(messy_path, index=False)
+    _write_text_if_changed(messy_path, _messy_frame().to_csv(index=False))
 
     sample = _format_frame()
     paths = {
@@ -155,13 +181,15 @@ def _generate_upload_fixtures() -> dict[str, Path]:
         "format Parquet": DATA_DIR / "format_sample.parquet",
         "format JSON": DATA_DIR / "format_sample.json",
     }
-    sample.to_csv(paths["format CSV"], index=False)
-    sample.to_excel(paths["format Excel"], index=False)
-    sample.to_parquet(paths["format Parquet"], index=False)
-    sample.to_json(paths["format JSON"], orient="records", indent=2)
+    _write_text_if_changed(paths["format CSV"], sample.to_csv(index=False))
+    _write_frame_if_changed(paths["format Excel"], sample, "excel")
+    _write_frame_if_changed(paths["format Parquet"], sample, "parquet")
+    _write_text_if_changed(
+        paths["format JSON"], sample.to_json(orient="records", indent=2)
+    )
 
     empty_path = DATA_DIR / "empty.csv"
-    empty_path.write_text("feature,target\n", encoding="utf-8")
+    _write_text_if_changed(empty_path, "feature,target\n")
     paths["messy synthetic"] = messy_path
     paths["empty CSV"] = empty_path
     return paths

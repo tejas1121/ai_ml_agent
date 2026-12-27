@@ -292,3 +292,46 @@ def test_no_report_skips_report_generation(monkeypatch, tmp_path):
 
     assert cli.main(["data.csv", "--no-report", "--out", str(output)]) == 0
     assert not (output / "report.html").exists()
+
+
+def test_report_rounds_column_examples_and_tuned_parameters_to_4_sig_figs(tmp_path):
+    run_dir = _saved_run(tmp_path, "binary")
+    run_json = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
+    run_json["dataset_report"]["columns"] = [
+        {
+            "name": "score",
+            "kind": "numeric",
+            "action": "use",
+            "reason": "",
+            "examples": ["0.123456789", 12345.6789, "1.23456e-05", "category_a", "42"],
+        }
+    ]
+    run_json["tuning"] = [
+        {
+            "model": "logistic",
+            "stopped_by": "trial limit",
+            "trials": 5,
+            "failed_trials": 0,
+            "seconds": 1.0,
+            "improved": True,
+            "best_parameters": {
+                "C": 0.0314159265,
+                "max_iter": 1000,
+                "nested": {"tol": 0.0001234567},
+                "penalty": "l2",
+                "use_bias": True,
+            },
+        }
+    ]
+    (run_dir / "run.json").write_text(json.dumps(run_json), encoding="utf-8")
+
+    report = build_report(run_dir).read_text(encoding="utf-8")
+
+    assert "0.1235, 1.235e+04, 1.235e-05, category_a, 42" in report
+    assert "0.123456789" not in report
+    assert "0.03142" in report
+    assert "0.0314159265" not in report
+    assert "0.0001235" in report
+    assert "0.0001234567" not in report
+    assert "1000" in report
+    assert "true" in report

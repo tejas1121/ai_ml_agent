@@ -93,6 +93,44 @@ def _read_json(path: Path) -> dict[str, Any]:
     return value
 
 
+def _format_sig_figs(value: Any, sig: int = 4) -> Any:
+    """Format floats (and float-formatted strings) to ``sig`` significant digits."""
+    if isinstance(value, bool) or isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return value
+        return f"{value:.{sig}g}"
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or not re.fullmatch(
+            r"[-+]?(?:\d+\.\d*|\.\d+)(?:[eE][-+]?\d+)?|[-+]?\d+[eE][-+]?\d+",
+            stripped,
+        ):
+            return value
+        try:
+            number = float(stripped)
+        except ValueError:
+            return value
+        if not math.isfinite(number):
+            return value
+        return f"{number:.{sig}g}"
+    return value
+
+
+def _round_params(value: Any, sig: int = 4) -> Any:
+    """Recursively round float parameter values to ``sig`` significant digits."""
+    if isinstance(value, dict):
+        return {key: _round_params(item, sig) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_round_params(item, sig) for item in value]
+    if isinstance(value, tuple):
+        return [_round_params(item, sig) for item in value]
+    if isinstance(value, float) and math.isfinite(value):
+        return float(f"{value:.{sig}g}")
+    return value
+
+
 def _number(value: Any, digits: int = 4) -> str:
     if value is None:
         return "Not recorded"
@@ -306,7 +344,7 @@ def _data_section(run: dict[str, Any]) -> str:
     column_rows = []
     for column in profile.get("columns", []):
         examples = column.get("examples", [])
-        example_text = ", ".join(str(value) for value in examples[:5])
+        example_text = ", ".join(str(_format_sig_figs(value, 4)) for value in examples[:5])
         column_rows.append(
             "<tr>"
             f"<td>{_escape(column.get('name', ''))}</td>"
@@ -488,7 +526,7 @@ def _search_section(run: dict[str, Any], run_dir: Path) -> str:
             "kept default settings"
             if not best_parameters
             else "best parameters "
-            + f"<code>{_escape(json.dumps(best_parameters, ensure_ascii=False, default=str))}</code>"
+            + f"<code>{_escape(json.dumps(_round_params(best_parameters, 4), ensure_ascii=False, default=str))}</code>"
         )
         tuning_items.append(
             f"<strong>{model}</strong>: {_escape(item.get('stopped_by', 'Not recorded'))}; "
