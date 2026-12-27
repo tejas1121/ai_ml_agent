@@ -527,10 +527,12 @@ def search_models(
             f"Planner reliability: invalid-action rate "
             f"{reliability['invalid_action_rate']:.3f}, repair rate "
             f"{reliability['repair_rate']:.3f}, no-op rate "
-            f"{reliability['no_op_rate']:.3f} "
+            f"{reliability['no_op_rate']:.3f}, duplicate rate "
+            f"{reliability['duplicate_rate']:.3f} "
             f"({reliability['invalid_actions']}/{reliability['attempts']}, "
             f"{reliability['repair_attempts']}/{reliability['attempts']}, "
-            f"{reliability['no_op_candidates']}/{reliability['attempts']}).\n"
+            f"{reliability['no_op_candidates']}/{reliability['attempts']}, "
+            f"{reliability['duplicate_proposals']}/{reliability['attempts']}).\n"
             + ("\n".join(attempt_lines) if attempt_lines else "  No planner attempts.")
         )
     return SearchResult(

@@ -78,14 +78,30 @@ def parameter_space(name: str, estimator: Any) -> dict[str, dict[str, Any]]:
     return recorder.fields
 
 
+def _matching_choice(value: Any, choices: Sequence[Any]) -> tuple[bool, Any]:
+    """Find the declared choice equal to ``value``, keeping its declared type.
+
+    ``1 == 1.0 == True`` in Python, but scikit-learn reads ``max_features=1`` as
+    one feature and ``1.0`` as all of them, so the declared value must be used.
+    """
+    for choice in choices:
+        if isinstance(value, bool) == isinstance(choice, bool) and value == choice:
+            return True, choice
+    return False, value
+
+
 def normalize_search_parameters(
     name: str, estimator: Any, parameters: dict[str, Any], *, snap: bool = False
 ) -> dict[str, Any]:
-    """Coerce numeric strings and optionally project values into Optuna's space."""
+    """Coerce values to their declared types and optionally project them into Optuna's space."""
     spaces = parameter_space(name, estimator)
     normalized = dict(parameters)
     for field_name, spec in spaces.items():
-        if field_name not in normalized or spec["type"] not in {"integer", "number"}:
+        if field_name not in normalized:
+            continue
+        if spec["type"] in {"categorical", "constant"}:
+            choices = spec["choices"] if spec["type"] == "categorical" else [spec["value"]]
+            _, normalized[field_name] = _matching_choice(normalized[field_name], choices)
             continue
         value = normalized[field_name]
         if isinstance(value, bool):
@@ -180,10 +196,10 @@ def validate_search_parameters(
             )
         elif spec["type"] == "categorical":
             requirement = f"one of {spec['choices']!r}"
-            valid = value in spec["choices"]
+            valid, _ = _matching_choice(value, spec["choices"])
         else:
             requirement = f"exactly {spec['value']!r}"
-            valid = value == spec["value"]
+            valid, _ = _matching_choice(value, [spec["value"]])
         if not valid:
             errors.append(f"{field_name} must be {requirement}; you gave {original!r}")
 

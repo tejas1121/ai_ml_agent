@@ -8,7 +8,7 @@ import html
 import json
 import math
 import re
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from string import Template
 from typing import Any
@@ -66,7 +66,12 @@ REPORT_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-_NUMBER_TOKEN = re.compile(r"(?<![\w.])[-+]?\d[\d,]*(?:\.\d+)?(?:[eE][-+]?\d+)?%?")
+_NUMBER_TOKEN = re.compile(
+    r"(?<![\w.])([-+]?\d[\d,]*(?:\.\d+)?(?:[eE][-+]?\d+)?)(\s?%|\s+per\s?cent\b)?",
+    re.IGNORECASE,
+)
+# Test scores on a 0-1 scale, which may also be quoted as percentages.
+_RATIO_METRICS = {"roc_auc", "f1_macro", "balanced_accuracy", "r2"}
 _NUMBER_WORD = re.compile(
     r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|"
     r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|"
@@ -74,7 +79,7 @@ _NUMBER_WORD = re.compile(
     r"eighty|ninety|hundred|thousand|million|billion|first|second|"
     r"third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|once|twice|"
     r"thrice|single|couple|pair|double|doubled|triple|tripled|half|"
-    r"halves|quarter|quarters|dozen|dozens|score|scores)\b",
+    r"halves|quarter|quarters|dozen|dozens)\b",
     re.IGNORECASE,
 )
 
@@ -517,6 +522,16 @@ def _leaderboard_table(path: Path) -> str:
     )
 
 
+def _planner_repeats(reliability: dict[str, Any]) -> str:
+    if "duplicate_proposals" not in reliability:  # runs saved before this was recorded
+        return ""
+    return (
+        f"<p>Duplicate proposals: {_escape(reliability['duplicate_proposals'])} of "
+        f"{_escape(reliability.get('attempts', 0))} (not evaluated again); no-op rate "
+        f"{_number(100 * float(reliability.get('no_op_rate', 0.0)), 1)}%.</p>"
+    )
+
+
 def _search_section(run: dict[str, Any], run_dir: Path) -> str:
     tuning_items = []
     for item in run.get("tuning", []):
@@ -593,6 +608,7 @@ def _search_section(run: dict[str, Any], run_dir: Path) -> str:
             f"{_number(planner.get('starting_cv_score'))} to "
             f"{_number(planner.get('final_cv_score'))}). "
             f"{_escape(planner.get('reason', ''))}</p>"
+            + _planner_repeats(planner.get("reliability") or {})
             + _list(attempts, "No planner attempts were recorded.")
         )
     return _section("Model search", content, "model-search")
@@ -633,12 +649,12 @@ def _validation_chart(entries: list[dict[str, Any]]) -> str:
     )
 
 
-def _embedded_png(path: Path, label: str) -> str:
+def _embedded_png(path: Path, label: str, alt: str) -> str:
     if not path.is_file():
         return ""
     encoded = base64.b64encode(path.read_bytes()).decode("ascii")
     return (
-        f'<figure><img class="chart" alt="{_escape(label)}" '
+        f'<figure><img class="chart" alt="{_escape(alt)}" '
         f'src="data:image/png;base64,{encoded}"><figcaption>{_escape(label)}</figcaption></figure>'
     )
 
@@ -654,10 +670,12 @@ def _explanation_section(run: dict[str, Any], run_dir: Path) -> str:
         content += _embedded_png(
             run_dir / "feature_importance.png",
             "Training-sample feature importance (not validation importance)",
+            "Bar chart of mean absolute contribution per column",
         )
         content += _embedded_png(
             run_dir / "shap_summary.png",
             "SHAP summary plot on a training sample",
+            "Beeswarm chart of SHAP values per feature",
         )
         return _section(
             "Explanations",
@@ -699,10 +717,12 @@ def _explanation_section(run: dict[str, Any], run_dir: Path) -> str:
     content += _embedded_png(
         run_dir / "feature_importance.png",
         "Training-sample feature importance (not validation importance)",
+        "Bar chart of mean absolute contribution per column",
     )
     content += _embedded_png(
         run_dir / "shap_summary.png",
         "SHAP summary plot on a training sample",
+        "Beeswarm chart of SHAP values per feature",
     )
     return _section("Explanations", content, "explanations")
 
@@ -737,23 +757,55 @@ def _reproducibility(run: dict[str, Any], pipeline: dict[str, Any]) -> str:
     return _section("Reproducibility", content, "reproducibility")
 
 
-def _decimal_token(token: str) -> str | None:
-    clean = token.rstrip("%").replace(",", "")
-    try:
-        number = Decimal(clean).normalize()
-    except InvalidOperation:
-        return None
-    return format(number, "f")
-
-
-def _number_facts(text: str) -> tuple[set[str], set[str]]:
-    numeric = {
-        value
-        for match in _NUMBER_TOKEN.findall(text)
-        if (value := _decimal_token(match)) is not None
-    }
+def _number_facts(text: str) -> tuple[set[tuple[Decimal, bool]], set[str]]:
+    """Extract ``(value, is_percent)`` pairs and spelled-out numbers from text."""
+    numeric = set()
+    for token, percent in _NUMBER_TOKEN.findall(text):
+        try:
+            numeric.add((Decimal(token.replace(",", "")), bool(percent)))
+        except InvalidOperation:
+            continue
     words = {word.casefold() for word in _NUMBER_WORD.findall(text)}
-    return numeric, words
+    # "a single split" states the same fact as "one split".
+    return numeric, {"one" if word == "single" else word for word in words}
+
+
+def _is_rounding_of(value: Decimal, fact: Decimal) -> bool:
+    """Tell whether ``value`` is ``fact`` correctly rounded to fewer decimals.
+
+    Whole-number facts such as row counts are never rounded, and a rounded value
+    needs two significant digits, so 0.33 cannot be passed off as 0.
+    """
+    exponent = value.as_tuple().exponent
+    if exponent > 0 or fact.as_tuple().exponent >= exponent:
+        return False
+    if fact == fact.to_integral_value() or len(value.as_tuple().digits) < 2:
+        return False
+    return any(
+        fact.quantize(Decimal(1).scaleb(exponent), rounding=mode) == value
+        for mode in (ROUND_HALF_UP, ROUND_HALF_EVEN)
+    )
+
+
+def _unverified_numbers(text: str, facts: str, test_scores: Any) -> bool:
+    """Tell whether ``text`` has a number that is neither a fact nor its rounding."""
+    fact_numbers, fact_words = _number_facts(facts)
+    if isinstance(test_scores, dict):
+        fact_numbers |= {
+            (Decimal(str(score)) * 100, True)
+            for name, score in test_scores.items()
+            if name in _RATIO_METRICS
+            and isinstance(score, (int, float))
+            and math.isfinite(score)
+        }
+    numbers, words = _number_facts(text)
+    return not words.issubset(fact_words) or any(
+        not any(
+            percent == fact_percent and (value == fact or _is_rounding_of(value, fact))
+            for fact, fact_percent in fact_numbers
+        )
+        for value, percent in numbers
+    )
 
 
 def _rewrite_paragraphs(
@@ -811,13 +863,8 @@ def _rewrite_paragraphs(
             or not all(isinstance(content[key], str) for key in content)
         ):
             raise ValueError("LLM response must contain summary and limitations strings only.")
-        original_numbers = _number_facts(facts)
-        rewritten_numbers = _number_facts(
-            content["summary"] + "\n" + content["limitations"]
-        )
-        if not rewritten_numbers[0].issubset(original_numbers[0]) or not rewritten_numbers[
-            1
-        ].issubset(original_numbers[1]):
+        rewritten = content["summary"] + "\n" + content["limitations"]
+        if _unverified_numbers(rewritten, facts, run.get("test")):
             return (
                 summary_text,
                 limitations_text,

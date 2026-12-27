@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
@@ -12,6 +13,7 @@ from sklearn.linear_model import LogisticRegression
 
 from src.autopilot import automl, planner
 from src.autopilot.models import CVResult, ZooModel, model_zoo
+from src.autopilot.report import build_report
 from src.llm import LLMClient, LLMResult, OllamaProvider, ProviderResponse
 from tests.test_models import fold_data, small_zoo, table
 
@@ -58,6 +60,30 @@ def candidates():
         logistic.name: initial,
         forest.name: better,
     }
+
+
+def forest_proposal(**parameters):
+    return proposal(
+        {"type": "change_model", "family": "extra_trees", "parameters": parameters}
+    )
+
+
+def count_cv(monkeypatch, score=0.5):
+    """Replace full CV with a fixed score and return the list of evaluated models."""
+    evaluated = []
+
+    def fake_cv(model, _data, before_fold=None):
+        evaluated.append(model)
+        return CVResult(
+            model, [score] * 3, [score] * 3, [np.zeros((2, 2))] * 3, 0.01
+        )
+
+    monkeypatch.setattr(planner, "cross_validate_model", fake_cv)
+    return evaluated
+
+
+def prompt_context(call):
+    return json.loads(call[0][1]["content"].split("Planner context:\n", 1)[1])
 
 
 def execute(client, *, margin=0.002, iterations=1):
@@ -280,11 +306,10 @@ def test_evaluation_failure_saves_raw_response_for_diagnostics(monkeypatch):
     assert "controlled CV failure" in failed_attempt["error"]
 
 
-def test_rejects_an_action_below_the_improvement_margin():
+def test_rejects_an_action_below_the_improvement_margin(monkeypatch):
     data, selected, initial, results = candidates()
-    result = results["extra_trees"]
-    result.scores = [0.601, 0.601, 0.601]
-    client = MockLLM([proposal({"type": "change_model", "family": "extra_trees"})])
+    count_cv(monkeypatch, 0.601)
+    client = MockLLM([forest_proposal(n_estimators=300)])
 
     outcome = planner.run_planner(
         data,
@@ -541,7 +566,9 @@ def test_identical_partial_member_update_is_noop_without_cv(monkeypatch):
     )
 
     attempt = outcome.details["attempts"][0]
-    assert attempt["status"] == "no_op"
+    assert attempt["status"] == "duplicate"
+    assert attempt["no_op"]
+    assert attempt["duplicate_of"] == "the current best pipeline"
     assert attempt["cv_score"] == current.cv.mean
     assert attempt["evaluated_parameters"]["extra_trees"]["n_estimators"] == 100
 
@@ -763,3 +790,209 @@ def test_planner_uses_training_folds_and_scores_test_once_at_the_end(
         ]
         == 100
     )
+
+
+def statuses(outcome):
+    return [attempt["status"] for attempt in outcome.details["attempts"]]
+
+
+def test_consecutive_repeat_reuses_the_stored_score_and_asks_again(monkeypatch):
+    evaluated = count_cv(monkeypatch)
+    client = MockLLM(
+        [
+            forest_proposal(n_estimators=200),
+            forest_proposal(n_estimators=200),
+            forest_proposal(n_estimators=300),
+        ]
+    )
+
+    outcome = execute(client, iterations=2)
+
+    assert [model.estimator.n_estimators for model in evaluated] == [200, 300]
+    assert statuses(outcome) == ["rejected", "duplicate", "rejected"]
+    duplicate = outcome.details["attempts"][1]
+    assert duplicate["cv_score"] == pytest.approx(0.5)
+    assert duplicate["duplicate_of"] == "the iteration 1 proposal"
+    assert "iteration 1 proposal" in prompt_context(client.calls[2])["repair_error"]
+    assert "0.5000" in prompt_context(client.calls[2])["repair_error"]
+
+
+def test_planner_stops_after_three_non_consecutive_repeats(monkeypatch):
+    evaluated = count_cv(monkeypatch)
+    client = MockLLM(
+        [
+            forest_proposal(n_estimators=200),
+            forest_proposal(n_estimators=200),  # duplicate 1
+            forest_proposal(n_estimators=300),
+            forest_proposal(n_estimators=200),  # duplicate 2
+            forest_proposal(n_estimators=400),
+            forest_proposal(n_estimators=300),  # duplicate 3
+            forest_proposal(n_estimators=500),  # never requested
+        ]
+    )
+
+    outcome = execute(client, iterations=6)
+
+    assert len(client.calls) == 6
+    assert [model.estimator.n_estimators for model in evaluated] == [200, 300, 400]
+    assert outcome.details["status"] == "stopped"
+    assert "3 duplicate proposals" in outcome.details["reason"]
+    reliability = outcome.details["reliability"]
+    assert reliability["duplicate_proposals"] == 3
+    assert reliability["duplicate_rate"] == pytest.approx(0.5)
+    assert reliability["no_op_candidates"] == 3
+    assert reliability["no_op_rate"] == pytest.approx(0.5)
+
+
+def test_repeating_a_duplicate_in_the_repair_ends_the_iteration(monkeypatch):
+    evaluated = count_cv(monkeypatch)
+    client = MockLLM([forest_proposal(n_estimators=200)] * 3)
+
+    outcome = execute(client, iterations=2)
+
+    assert len(evaluated) == 1
+    assert statuses(outcome) == ["rejected", "duplicate", "duplicate"]
+    assert outcome.details["status"] == "completed"
+
+
+@pytest.mark.parametrize(
+    "tuned, repeated",
+    [
+        ({"n_estimators": 400}, {"n_estimators": 400}),
+        ({"n_estimators": 400}, {"n_estimators": "400"}),
+        ({"max_features": 1.0}, {"max_features": 1}),
+        ({"max_features": 0.3, "n_estimators": 200}, {"max_features": 0.3}),
+    ],
+)
+def test_proposal_equal_to_tuned_parameters_is_rejected_without_cv(
+    monkeypatch, tuned, repeated
+):
+    evaluated = count_cv(monkeypatch)
+    data, selected, initial, results = candidates()
+    forest = results["extra_trees"]
+    forest.model.estimator.set_params(**tuned)
+    forest.scores = [0.55] * 3
+    client = MockLLM([forest_proposal(**repeated), forest_proposal(n_estimators=100)])
+
+    outcome = planner.run_planner(
+        data, selected, initial, results, "", [], warm_start_enabled=False,
+        iterations=1, time_budget=None, allow_ensemble=False, client=client,
+    )
+
+    first = outcome.details["attempts"][0]
+    assert first["status"] == "duplicate"
+    assert first["cv_score"] == pytest.approx(0.55)
+    assert first["duplicate_of"] == "the already-evaluated extra_trees settings"
+    assert len(evaluated) == 1
+
+
+def test_signature_ignores_how_the_same_settings_are_written():
+    _, _, _, results = candidates()
+    model = results["logistic_regression"].model
+
+    def signature(scale, c):
+        estimator = LogisticRegression(max_iter=1000, C=c)
+        config = replace(model.config, scale=scale)
+        return planner._candidate_signature(
+            [replace(model, estimator=estimator, feature_config=config)]
+        )
+
+    assert signature(True, 38.724373) == signature("standard", 38.72)
+    assert signature(True, 38.724373) != signature("standard", 38.8)
+    assert signature(True, 38.72) != signature("robust", 38.72)
+
+
+def test_failed_candidate_is_not_evaluated_again(monkeypatch):
+    calls = []
+
+    def failing_cv(model, _data, before_fold=None):
+        calls.append(model)
+        raise RuntimeError("controlled CV failure")
+
+    monkeypatch.setattr(planner, "cross_validate_model", failing_cv)
+    client = MockLLM(
+        [forest_proposal(n_estimators=200)] * 2
+        + [proposal({"type": "change_model", "family": "extra_trees"})]
+    )
+
+    outcome = execute(client)
+
+    assert len(calls) == 1
+    assert statuses(outcome) == ["evaluation_error", "duplicate", "accepted"]
+    assert outcome.details["attempts"][1]["cv_score"] is None
+    assert "controlled CV failure" in outcome.details["attempts"][1]["error"]
+
+
+def test_prompt_lists_current_best_tuned_settings_and_distinct_tried_actions(
+    monkeypatch,
+):
+    count_cv(monkeypatch)
+    client = MockLLM(
+        [
+            forest_proposal(n_estimators=200),
+            forest_proposal(n_estimators=200),
+            forest_proposal(n_estimators=300),
+        ]
+    )
+
+    execute(client, iterations=2)
+
+    first = prompt_context(client.calls[0])
+    assert first["current_best_model"] == [
+        {
+            "family": "logistic_regression",
+            "parameters": {"C": 1.0, "class_weight": None},
+        }
+    ]
+    assert first["current_best_cv_score"] == pytest.approx(0.6)
+    forest = first["already_evaluated_family_settings"]["extra_trees"]
+    assert forest["cv_score"] == pytest.approx(0.8)
+    assert "n_estimators" in forest["parameters"]
+    assert first["already_tried_actions"] == []
+    assert prompt_context(client.calls[2])["already_tried_actions"] == [
+        {
+            "action": {
+                "type": "change_model",
+                "family": "extra_trees",
+                "parameters": {"n_estimators": 200},
+            },
+            "status": "rejected",
+            "cv_score": pytest.approx(0.5),
+        }
+    ]
+    assert "Never repeat an action" in client.calls[0][0][1]["content"]
+
+
+def test_duplicate_count_and_no_op_rate_are_saved_with_the_run(
+    isolated_memory, monkeypatch, tmp_path
+):
+    repeated = forest_proposal(n_estimators=100)
+    client = MockLLM([repeated] * 4)
+    monkeypatch.setattr(planner, "LLMClient", lambda: client)
+
+    result = automl.run_automl(
+        table("binary"),
+        "target",
+        seed=3,
+        zoo=small_zoo("binary"),
+        folds=3,
+        max_trials=0,
+        ensemble=False,
+        explain=False,
+        planner=True,
+        planner_iterations=2,
+        planner_time_budget=None,
+        planner_improvement_margin=1.0,  # nothing can be accepted
+    )
+    result.save(tmp_path)
+
+    saved = json.loads((tmp_path / "run.json").read_text(encoding="utf-8"))["planner"]
+    reliability = saved["reliability"]
+    duplicates = [a for a in saved["attempts"] if a["status"] == "duplicate"]
+    assert reliability["duplicate_proposals"] == len(duplicates) >= 2
+    assert reliability["no_op_rate"] == pytest.approx(
+        reliability["no_op_candidates"] / reliability["attempts"]
+    )
+    assert "duplicate rate" in result.leaderboard.to_text()
+    html = build_report(tmp_path).read_text(encoding="utf-8")
+    assert f"Duplicate proposals: {len(duplicates)} of {len(saved['attempts'])}" in html

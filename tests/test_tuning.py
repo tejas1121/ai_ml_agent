@@ -141,3 +141,22 @@ def test_tuning_does_not_change_the_default_model():
     tune_model(default, data, 3, None)
     assert model.estimator.alpha == 1.0
     np.testing.assert_array_equal(default.scores, before)
+
+
+@pytest.mark.parametrize("value", [1, 1.0])
+def test_categorical_values_keep_their_declared_type(value):
+    model = small_zoo("binary")[1]
+    valid, reason, merged = tuning.merge_search_parameters(
+        model.name, model.estimator, {"max_features": value}
+    )
+    assert (valid, reason) == (True, "")
+    # scikit-learn reads the integer 1 as "one feature" but 1.0 as "all features".
+    assert type(merged["max_features"]) is float
+
+
+def test_boolean_is_not_accepted_as_a_numeric_choice():
+    model = small_zoo("binary")[1]
+    valid, reason, _ = tuning.merge_search_parameters(
+        model.name, model.estimator, {"max_features": True}
+    )
+    assert not valid and "max_features must be one of" in reason

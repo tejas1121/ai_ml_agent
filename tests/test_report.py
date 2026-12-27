@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 from types import SimpleNamespace
@@ -335,3 +336,89 @@ def test_report_rounds_column_examples_and_tuned_parameters_to_4_sig_figs(tmp_pa
     assert "0.0001234567" not in report
     assert "1000" in report
     assert "true" in report
+
+
+def _llm_report(tmp_path, summary, limitations="Results can vary."):
+    """Build a report from the saved facts of the real diabetes run and an LLM reply."""
+    run = {
+        "source_file_name": "03_regression_diabetes.csv",
+        "target": "progression",
+        "task": "regression",
+        "selected": "ridge",
+        "selection_metric": "rmse",
+        "test": {"rmse": 58.41113325521532, "r2": 0.334651123429221},
+        "train_rows": 353,
+        "test_rows": 89,
+    }
+    (tmp_path / "run.json").write_text(json.dumps(run), encoding="utf-8")
+    (tmp_path / "pipeline.json").write_text("{}", encoding="utf-8")
+    reply = json.dumps({"summary": summary, "limitations": limitations})
+    client = SimpleNamespace(
+        chat=lambda *_args, **_kwargs: SimpleNamespace(text=reply, cached=False)
+    )
+    return build_report(tmp_path, llm_report=True, client=client).read_text(
+        encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "The RMSE is 58.4.",
+        "The RMSE is 58.41.",
+        "The RMSE is 58.4111.",
+        "The model explains 33% of the variation.",
+        "The model explains 33.5 percent of the variation.",
+        "R\u00b2 is 0.33.",
+        "It was trained on 353 rows and tested on 89.",
+        "The test scores come from a single split.",
+    ],
+)
+def test_llm_report_accepts_facts_and_their_correct_roundings(tmp_path, summary):
+    report = _llm_report(tmp_path, summary)
+    assert "LLM rewrite applied" in report
+    assert summary in report
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "The RMSE is 58.5.",
+        "The RMSE is 58.42.",
+        "The error is 58.41%.",
+        "The model explains 34% of the variation.",
+        "R\u00b2 is 0.34.",
+        "R\u00b2 is 0.",
+        "It was trained on 350 rows.",
+        "The model is right ninety times.",
+        "The RMSE is 58.41, better than 61.2 before.",
+    ],
+)
+def test_llm_report_rejects_invented_or_wrongly_rounded_numbers(tmp_path, summary):
+    report = _llm_report(tmp_path, summary)
+    assert "could not be verified against the results" in report
+    assert summary not in report
+
+
+def test_real_diabetes_llm_reply_is_accepted(tmp_path):
+    summary = (
+        "The model's test RMSE is 58.41 target units, explaining about 33% of the "
+        "variation in progression (R\u00b2 0.33). The dataset used is "
+        "03_regression_diabetes.csv."
+    )
+    limitations = (
+        "The evaluation uses a single train/test split. The model was chosen based on "
+        "cross-validation, which can lead to overly optimistic CV scores. The training "
+        "split contains 353 rows."
+    )
+    assert "LLM rewrite applied" in _llm_report(tmp_path, summary, limitations)
+
+
+def test_training_importance_figure_and_label_appear_once(tmp_path):
+    run_dir = _saved_run(tmp_path, "regression")
+    image = b"\x89PNG\r\n\x1a\nimportance"
+    (run_dir / "feature_importance.png").write_bytes(image)
+    report = build_report(run_dir).read_text(encoding="utf-8")
+
+    assert report.count(base64.b64encode(image).decode("ascii")) == 1
+    assert report.count("Training-sample feature importance") == 1

@@ -24,6 +24,7 @@ from src.autopilot.models import (
 from src.autopilot.tuning import (
     describe_parameter_space,
     merge_search_parameters,
+    parameter_space,
 )
 from src.infra import is_infrastructure_error
 from src.llm import LLMClient, LLMResult, OllamaProvider
@@ -32,6 +33,8 @@ DEFAULT_ITERATIONS = 6
 DEFAULT_TIME_BUDGET = 900.0
 DEFAULT_IMPROVEMENT_MARGIN = 0.002
 MAX_REPAIRS = 2
+MAX_DUPLICATES = 3                     # stop after this many repeats, consecutive or not
+SIGNATURE_DIGITS = 4                   # floats equal to this many digits are the same setting
 TEMPERATURE = 0.2
 MAX_FEATURE_INTERACTIONS = 32
 MAX_TEXT_FEATURES = 1000
@@ -78,6 +81,8 @@ def disabled_planner_details(warm_start_enabled: bool = False) -> dict[str, Any]
             "repair_rate": 0.0,
             "no_op_candidates": 0,
             "no_op_rate": 0.0,
+            "duplicate_proposals": 0,
+            "duplicate_rate": 0.0,
         },
     }
 
@@ -93,15 +98,28 @@ def _truncate_response(text: str) -> str:
     return text[: MAX_RAW_RESPONSE_LENGTH - 3] + "..."
 
 
+def _canonical_value(value: Any) -> Any:
+    if isinstance(value, float) and math.isfinite(value):
+        return float(f"{value:.{SIGNATURE_DIGITS}g}")
+    return value
+
+
 def _candidate_signature(models: list[ZooModel]) -> str:
+    """Identify a candidate by its settings, however the action was written."""
     description = []
     for model in sorted(models, key=lambda item: item.name):
+        config = model.config.to_dict()
+        if config["scale"] is True:  # FeatureConfig defines True as "standard"
+            config["scale"] = "standard"
         description.append(
             {
                 "name": model.name,
                 "family": model.family,
-                "parameters": model.estimator.get_params(deep=False),
-                "feature_config": model.config.to_dict(),
+                "parameters": {
+                    name: _canonical_value(value)
+                    for name, value in model.estimator.get_params(deep=False).items()
+                },
+                "feature_config": config,
             }
         )
     serialized = json.dumps(
@@ -119,6 +137,34 @@ def _model_description(models: list[ZooModel]) -> list[dict[str, Any]]:
         }
         for model in models
     ]
+
+
+def _search_settings(model: ZooModel) -> dict[str, Any]:
+    """Return the model's current values for the parameters the planner may change."""
+    settings = model.estimator.get_params(deep=False)
+    return {
+        name: _canonical_value(settings[name])
+        for name in parameter_space(model.name, model.estimator)
+        if name in settings
+    }
+
+
+def _tried_actions(attempts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """List each distinct proposed action once, with its CV result or error."""
+    tried: dict[str, dict[str, Any]] = {}
+    for attempt in attempts:
+        if attempt["action"] is None:
+            continue
+        entry = {
+            "action": attempt["action"],
+            "status": attempt["status"],
+            "cv_score": attempt["cv_score"],
+        }
+        if attempt["error"] and attempt["status"] != "duplicate":
+            entry["error"] = attempt["error"]
+        # Keep the first outcome: later entries for the same action are repeats.
+        tried.setdefault(json.dumps(attempt["action"], sort_keys=True), entry)
+    return list(tried.values())
 
 
 def _object_schema(
@@ -143,8 +189,6 @@ def parameter_schema_fields(
     family: str, model: ZooModel
 ) -> dict[str, dict[str, Any]]:
     """Translate the tuner distributions into JSON Schema property rules."""
-    from src.autopilot.tuning import parameter_space
-
     fields: dict[str, dict[str, Any]] = {}
     for name, spec in parameter_space(family, model.estimator).items():
         if spec["type"] == "integer":
@@ -298,7 +342,19 @@ def _make_prompt(
         "selection_metric": metric.name,
         "higher_is_better": metric.higher_is_better,
         "current_best_cv_score": current.cv.mean,
+        "current_best_model": [
+            {"family": model.name, "parameters": _search_settings(model)}
+            for model in current.models
+        ],
         "current_best_pipeline": _model_description(current.models),
+        "already_evaluated_family_settings": {
+            family: {
+                "parameters": _search_settings(result.model),
+                "cv_score": result.mean,
+            }
+            for family, result in sorted(family_results.items())
+        },
+        "already_tried_actions": _tried_actions(attempts),
         "current_ensemble_members": existing_members if len(existing_members) > 1 else [],
         "dataset_profile_and_quality_report": data.report.to_text(),
         "leaderboard_summary": leaderboard_summary,
@@ -314,23 +370,6 @@ def _make_prompt(
             "scale": [False, True, *SCALE_METHODS],
         },
         "ensemble_actions_allowed": allow_ensemble,
-        "last_attempts": [
-            {
-                key: attempt[key]
-                for key in (
-                    "iteration",
-                    "attempt",
-                    "hypothesis",
-                    "action",
-                    "status",
-                    "cv_score",
-                    "accepted",
-                    "error",
-                )
-                if key in attempt
-            }
-            for attempt in attempts[-5:]
-        ],
     }
     if warm_start_enabled:
         prompt_context["retrieved_autopilot_memory_suggestions"] = warm_start_suggestions
@@ -377,6 +416,10 @@ def _make_prompt(
                 "omitted fields retain that member's actual current values. Proposals "
                 "are evaluated "
                 "on the same training-only CV folds; never use test-set results.\n"
+                "Never repeat an action in already_tried_actions, and never propose "
+                "parameters equal to current_best_model or to that family's "
+                "already_evaluated_family_settings: their CV scores are known and "
+                "repeats are rejected.\n"
                 f"Valid complete example:\n{json.dumps(example, ensure_ascii=False)}\n\n"
                 f"Planner context:\n{json.dumps(prompt_context, ensure_ascii=False, default=str)}"
             ),
@@ -714,6 +757,7 @@ def _details(
     invalid = sum(item["status"] == "invalid_action" for item in attempts)
     repairs = sum(bool(item["repair"]) for item in attempts)
     no_ops = sum(bool(item["no_op"]) for item in attempts)
+    duplicates = sum(item["status"] == "duplicate" for item in attempts)
     return {
         "enabled": True,
         "status": status,
@@ -740,6 +784,8 @@ def _details(
             "repair_rate": repairs / count if count else 0.0,
             "no_op_candidates": no_ops,
             "no_op_rate": no_ops / count if count else 0.0,
+            "duplicate_proposals": duplicates,
+            "duplicate_rate": duplicates / count if count else 0.0,
         },
     }
 
@@ -806,6 +852,13 @@ def run_planner(
         for result in family_candidates.values()
     }
     evaluated[current.signature] = current
+    origins = {
+        _candidate_signature([result.model]): f"the already-evaluated {name} settings"
+        for name, result in family_candidates.items()
+    }
+    origins[current.signature] = "the starting pipeline"
+    failed: dict[str, str] = {}
+    duplicates = 0
     llm_calls = 0
     iterations_used = 0
     accepted_iteration: int | None = None
@@ -845,6 +898,7 @@ def run_planner(
                 repair_error = ""
                 completed = False
                 invalid_fingerprints: set[str] = set()
+                duplicate_signatures: set[str] = set()
                 for repair_number in range(MAX_REPAIRS + 1):
                     repair = repair_number > 0
                     try:
@@ -973,21 +1027,62 @@ def run_planner(
                         break
 
                     signature = _candidate_signature(candidate_models)
-                    if signature == current.signature:
-                        attempt["status"] = "no_op"
+                    proposed_candidate = evaluated.get(signature)
+                    # A known candidate is still useful if it beats the incumbent,
+                    # for example a family model that scores above the ensemble.
+                    if signature in failed or (
+                        proposed_candidate is not None
+                        and not _beats(
+                            proposed_candidate.cv.mean,
+                            current.cv.mean,
+                            metric.higher_is_better,
+                            improvement_margin,
+                        )
+                    ):
+                        duplicates += 1
+                        repeated = signature in duplicate_signatures
+                        duplicate_signatures.add(signature)
+                        origin = (
+                            "the current best pipeline"
+                            if signature == current.signature
+                            else origins[signature]
+                        )
+                        if proposed_candidate is None:
+                            outcome = f"which failed: {failed[signature]}"
+                        else:
+                            attempt["cv_score"] = proposed_candidate.cv.mean
+                            outcome = (
+                                f"CV {metric.name} {proposed_candidate.cv.mean:.4f}"
+                            )
+                        attempt["status"] = "duplicate"
                         attempt["no_op"] = True
-                        attempt["cv_score"] = current.cv.mean
+                        attempt["duplicate_of"] = origin
+                        attempt["error"] = (
+                            f"Duplicate proposal: same settings as {origin} ({outcome}). "
+                            "It was not evaluated again."
+                        )
                         attempt["seconds"] = round(
                             time.perf_counter() - llm_started, 3
                         )
                         attempts.append(attempt)
                         progress(
-                            f"Planner iteration {iteration}: {attempt['status']} "
-                            f"({metric.name} {current.cv.mean:.4f})"
+                            f"Planner iteration {iteration}: duplicate of {origin} "
+                            f"({outcome})"
                         )
-                        completed = True
-                        break
-                    proposed_candidate = evaluated.get(signature)
+                        repair_error = (
+                            attempt["error"]
+                            + " Propose a different family, parameter value or feature change."
+                        )
+                        if duplicates >= MAX_DUPLICATES:
+                            stop_status = "stopped"
+                            stop_reason = (
+                                f"Planner stopped after {duplicates} duplicate proposals."
+                            )
+                            break
+                        if repeated or repair_number == MAX_REPAIRS:
+                            completed = True
+                            break
+                        continue
                     try:
                         if proposed_candidate is None and known_cv is not None:
                             known_members = candidate_member_results or [known_cv]
@@ -1075,17 +1170,11 @@ def run_planner(
                         attempt["error"] = _short_error(error)
                         attempt["raw_response"] = _truncate_response(response.text)
                         attempt["seconds"] = round(time.perf_counter() - llm_started, 3)
-                        fingerprint = _invalid_fingerprint(action, response.text)
-                        repeated = fingerprint in invalid_fingerprints
-                        invalid_fingerprints.add(fingerprint)
-                        if repeated:
-                            attempt["error"] += (
-                                " The repair repeated the identical failing action; "
-                                "stopping this iteration."
-                            )
+                        failed[signature] = attempt["error"]
+                        origins[signature] = f"the iteration {iteration} proposal"
                         attempts.append(attempt)
                         repair_error = f"Candidate evaluation failed: {_short_error(error)}"
-                        if repeated or repair_number == MAX_REPAIRS:
+                        if repair_number == MAX_REPAIRS:
                             completed = True
                             break
                         continue
@@ -1093,6 +1182,7 @@ def run_planner(
                     if proposed_candidate is None:
                         raise RuntimeError("Planner proposal did not produce a candidate.")
                     evaluated[signature] = proposed_candidate
+                    origins.setdefault(signature, f"the iteration {iteration} proposal")
                     candidate_cv = proposed_candidate.cv
                     attempt["cv_score"] = candidate_cv.mean
                     same_score = round(candidate_cv.mean, 6) == round(current.cv.mean, 6)
