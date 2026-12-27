@@ -502,6 +502,38 @@ Regenerate with `python scripts\build_dashboard.py`, then open
 `python scripts\build_dashboard.py --check`. The dashboard is read-only and
 works offline.
 
+## Run with Docker
+
+Build and start the stack:
+
+```powershell
+docker compose build
+docker compose up -d
+```
+
+Stop the stack with `docker compose stop`. Remove the containers while keeping
+their named volumes with `docker compose down`; add `-v` only when you intend
+to delete the uploaded datasets, job database, results, and optional Ollama
+models.
+
+Persistent Docker data is kept in named volumes:
+
+- `tabagent_runtime`: uploads and `runtime/autopilot_api.db`
+- `tabagent_results_demo`: API job artifacts under `/app/results/demo`
+- `tabagent_ollama`: optional container Ollama models
+
+By default, the app expects Ollama on the host at
+`http://host.docker.internal:11434`. To run Ollama in the compose stack instead,
+set the app URL to the compose service and enable the optional profile:
+
+```powershell
+$env:AUTOPILOT_OLLAMA_URL="http://ollama:11434"
+docker compose --profile ollama up -d
+```
+
+The API at port `8000` is unauthenticated and has no login; only expose it on
+trusted networks.
+
 ## Run the API
 
 Start the FastAPI backend wrapping AutoPilot (interactive OpenAPI docs at
