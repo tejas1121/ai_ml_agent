@@ -1,8 +1,15 @@
 # TabAgent: experiment code and frozen results
 
+[![CI](https://github.com/tejas1121/ai_ml_agent/actions/workflows/ci.yml/badge.svg)](https://github.com/tejas1121/ai_ml_agent/actions/workflows/ci.yml)
+
 This repository contains the plain and memory LLM agents, a no-LLM zoo, and
 conventional baselines for **Does Experiment Memory Help? A Budget-Matched
 Study of LLM Agents for Tabular AutoML**.
+
+## Continuous integration
+
+GitHub Actions runs the backend and frontend checks on every push and pull
+request. The Docker image is built for pushes to `main` only.
 
 ## Results at a glance
 
