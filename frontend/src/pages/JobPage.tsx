@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import Papa from "papaparse";
 import { Link, useParams } from "react-router-dom";
 import {
   Bar,
@@ -17,6 +18,7 @@ import {
   getJobResults,
   getModelUrl,
   getReportUrl,
+  predictWithJob,
   type JobResponse,
   type JobResultsResponse,
 } from "../api/client";
@@ -758,7 +760,163 @@ function ResultsSection({
           </ul>
         </section>
       )}
+
+      <PredictPanel jobId={jobId} />
     </div>
+  );
+}
+
+const PREDICT_ACCEPT = ".csv,.tsv,.xlsx,.xlsm,.parquet,.json";
+const MAX_PREVIEW_ROWS = 20;
+
+function PredictPanel({ jobId }: { jobId: string }) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const [selectedFileName, setSelectedFileName] = useState<string | null>(null);
+
+  const predictMutation = useMutation({
+    mutationFn: (file: File) => predictWithJob(jobId, file),
+  });
+
+  const parsed = useMemo(() => {
+    if (!predictMutation.data) {
+      return null;
+    }
+    const result = Papa.parse<Record<string, string>>(predictMutation.data, {
+      header: true,
+      skipEmptyLines: true,
+    });
+    const columns = (result.meta.fields ?? []).filter((col) => col.length > 0);
+    const rows = result.data;
+    return {
+      columns,
+      rows,
+      previewRows: rows.slice(0, MAX_PREVIEW_ROWS),
+    };
+  }, [predictMutation.data]);
+
+  function handleDownload() {
+    if (!predictMutation.data) {
+      return;
+    }
+    const blob = new Blob([predictMutation.data], {
+      type: "text/csv;charset=utf-8;",
+    });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `predictions_${jobId}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  }
+
+  return (
+    <section
+      aria-labelledby="predict-heading"
+      className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h2 id="predict-heading" className="text-base font-semibold text-slate-900">
+            Predict on new data
+          </h2>
+          <p className="mt-1 text-sm text-slate-600">
+            Upload a table (CSV, TSV, XLSX, XLSM, Parquet, or JSON) to score new rows
+            using this job&apos;s pipeline.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            ref={inputRef}
+            id="predict-file"
+            type="file"
+            accept={PREDICT_ACCEPT}
+            className="sr-only"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (!file) {
+                return;
+              }
+              setSelectedFileName(file.name);
+              predictMutation.mutate(file);
+            }}
+          />
+          <button
+            type="button"
+            disabled={predictMutation.isPending}
+            onClick={() => inputRef.current?.click()}
+            className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white shadow-xs hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600 disabled:opacity-60"
+          >
+            {predictMutation.isPending ? "Predicting…" : "Upload & predict"}
+          </button>
+          {parsed && (
+            <button
+              type="button"
+              onClick={handleDownload}
+              className="rounded-md border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-800 shadow-xs hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+            >
+              Download CSV
+            </button>
+          )}
+        </div>
+      </div>
+
+      {selectedFileName && (
+        <p className="mt-2 text-xs text-slate-500">File: {selectedFileName}</p>
+      )}
+
+      {predictMutation.isError && (
+        <div className="mt-4">
+          <ErrorBanner
+            title="Prediction failed"
+            message={predictMutation.error.message}
+          />
+        </div>
+      )}
+
+      {parsed && (
+        <div className="mt-4 space-y-2">
+          <p className="text-xs text-slate-600">
+            {parsed.rows.length > MAX_PREVIEW_ROWS
+              ? `Showing first ${MAX_PREVIEW_ROWS} of ${parsed.rows.length} predicted rows.`
+              : `Showing ${parsed.rows.length} predicted ${parsed.rows.length === 1 ? "row" : "rows"}.`}
+          </p>
+          {parsed.columns.length > 0 && parsed.previewRows.length > 0 ? (
+            <div className="overflow-x-auto rounded-lg border border-slate-200">
+              <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
+                <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wide text-slate-600">
+                  <tr>
+                    {parsed.columns.map((col) => (
+                      <th key={col} scope="col" className="whitespace-nowrap px-3 py-2">
+                        {col}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 bg-white">
+                  {parsed.previewRows.map((row, rowIdx) => (
+                    <tr key={rowIdx}>
+                      {parsed.columns.map((col) => (
+                        <td
+                          key={col}
+                          className="max-w-xs truncate whitespace-nowrap px-3 py-2 text-slate-700"
+                        >
+                          {row[col] ?? ""}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <p className="text-sm text-slate-500">No prediction rows were returned.</p>
+          )}
+        </div>
+      )}
+    </section>
   );
 }
 

@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import type { ReactNode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -347,5 +348,121 @@ describe("JobPage", () => {
     expect(
       screen.queryByRole("heading", { name: "Planner / AI agent" }),
     ).not.toBeInTheDocument();
+  });
+
+  it("uploads a file in PredictPanel, parses CSV with commas/quotes, shows first 20 rows, and downloads full CSV", async () => {
+    const csvRows = ["notes,prediction"];
+    for (let i = 1; i <= 25; i += 1) {
+      csvRows.push(`"Customer ${i}, VIP",yes`);
+    }
+    const csvPayload = csvRows.join("\n");
+
+    server.use(
+      http.get(`${API}/api/jobs/${JOB_ID}`, () => HttpResponse.json(baseJob)),
+      http.get(`${API}/api/jobs/${JOB_ID}/results`, () =>
+        HttpResponse.json({
+          job_id: JOB_ID,
+          source_file_name: "customers.csv",
+          target: "churn",
+          task: "binary",
+          selected: "ridge",
+          metrics: { selection_metric: "roc_auc", cv: { roc_auc: 0.8 }, test: { roc_auc: 0.82 } },
+          reliability: { near_chance: false, message: null },
+          leaderboard: [],
+          tuning: [],
+          ensemble: "Ensemble: not used.",
+          explanations: null,
+          warnings: [],
+          dropped_columns: {},
+        }),
+      ),
+      http.post(`${API}/api/jobs/${JOB_ID}/predict`, () =>
+        new HttpResponse(csvPayload, {
+          status: 200,
+          headers: { "Content-Type": "text/csv" },
+        }),
+      ),
+    );
+
+    const createUrlSpy = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:mock-predictions");
+    const revokeUrlSpy = vi
+      .spyOn(URL, "revokeObjectURL")
+      .mockImplementation(() => {});
+    const clickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, "click")
+      .mockImplementation(() => {});
+
+    try {
+      const user = userEvent.setup({ applyAccept: false });
+      renderJobPage();
+
+      await screen.findByRole("heading", { name: "Predict on new data" });
+      const input = document.getElementById("predict-file") as HTMLInputElement;
+      await user.upload(
+        input,
+        new File(["notes\nhello\n"], "new_customers.csv", { type: "text/csv" }),
+      );
+
+      expect(
+        await screen.findByText("Showing first 20 of 25 predicted rows."),
+      ).toBeInTheDocument();
+      expect(screen.getByText("Customer 1, VIP")).toBeInTheDocument();
+      expect(screen.getByText("Customer 20, VIP")).toBeInTheDocument();
+      expect(screen.queryByText("Customer 21, VIP")).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole("button", { name: "Download CSV" }));
+      expect(createUrlSpy).toHaveBeenCalledTimes(1);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(revokeUrlSpy).toHaveBeenCalledWith("blob:mock-predictions");
+    } finally {
+      createUrlSpy.mockRestore();
+      revokeUrlSpy.mockRestore();
+      clickSpy.mockRestore();
+    }
+  });
+
+  it("shows missing-column prediction error clearly as plain text", async () => {
+    server.use(
+      http.get(`${API}/api/jobs/${JOB_ID}`, () => HttpResponse.json(baseJob)),
+      http.get(`${API}/api/jobs/${JOB_ID}/results`, () =>
+        HttpResponse.json({
+          job_id: JOB_ID,
+          source_file_name: "customers.csv",
+          target: "churn",
+          task: "binary",
+          selected: "ridge",
+          metrics: { selection_metric: "roc_auc", cv: { roc_auc: 0.8 }, test: { roc_auc: 0.82 } },
+          reliability: { near_chance: false, message: null },
+          leaderboard: [],
+          tuning: [],
+          ensemble: "Ensemble: not used.",
+          explanations: null,
+          warnings: [],
+          dropped_columns: {},
+        }),
+      ),
+      http.post(`${API}/api/jobs/${JOB_ID}/predict`, () =>
+        HttpResponse.json(
+          { detail: "Missing required column(s): income, age." },
+          { status: 400 },
+        ),
+      ),
+    );
+
+    const user = userEvent.setup({ applyAccept: false });
+    renderJobPage();
+
+    await screen.findByRole("heading", { name: "Predict on new data" });
+    const input = document.getElementById("predict-file") as HTMLInputElement;
+    await user.upload(
+      input,
+      new File(["notes\nhello\n"], "bad_predict.csv", { type: "text/csv" }),
+    );
+
+    expect(
+      await screen.findByText("Missing required column(s): income, age."),
+    ).toBeInTheDocument();
   });
 });

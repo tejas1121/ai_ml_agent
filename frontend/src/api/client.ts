@@ -116,3 +116,36 @@ export function getReportUrl(jobId: string): string {
 export function getModelUrl(jobId: string): string {
   return `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/model`;
 }
+
+export async function predictWithJob(jobId: string, file: File): Promise<string> {
+  const form = new FormData();
+  form.append("file", file);
+
+  let response: Response;
+  try {
+    response = await fetch(
+      `${API_BASE_URL}/api/jobs/${encodeURIComponent(jobId)}/predict`,
+      {
+        method: "POST",
+        body: form,
+      },
+    );
+  } catch {
+    throw new ApiError(0, "Could not reach the AutoPilot API server.");
+  }
+
+  const text = await response.text();
+  if (!response.ok) {
+    let body: unknown = null;
+    if (text) {
+      try {
+        body = JSON.parse(text) as unknown;
+      } catch {
+        body = null;
+      }
+    }
+    const fallback = `Prediction failed (${response.status} ${response.statusText || "Error"}).`;
+    throw new ApiError(response.status, extractErrorMessage(body, fallback));
+  }
+  return text;
+}
