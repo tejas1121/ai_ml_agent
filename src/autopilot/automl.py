@@ -465,6 +465,8 @@ def search_models(
         )
     planner_details = autopilot_planner.disabled_planner_details(warm_start)
     if planner:
+        if on_stage is not None:
+            on_stage("planner")
         starting_cv = chosen_cv
         outcome = autopilot_planner.run_planner(
             data,

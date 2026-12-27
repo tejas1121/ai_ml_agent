@@ -87,6 +87,10 @@ describe("NewRunPage", () => {
     expect(screen.getByLabelText(/Local LLM planner/i)).toBeDisabled();
     expect(screen.getByLabelText(/LLM-rewritten report summary/i)).toBeDisabled();
     expect(screen.getByText(/Ollama is not reachable/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Max tuning trials/i)).toHaveValue(10);
+    expect(
+      screen.getAllByText(/uses the local LLM, adds several minutes/i).length,
+    ).toBeGreaterThanOrEqual(1);
   });
 
   it("shows API upload errors safely as plain text", async () => {
@@ -155,13 +159,13 @@ describe("NewRunPage", () => {
           job_id: "22222222-2222-4222-8222-222222222222",
           dataset_id: samplePreview.dataset_id,
           source_file_name: "diabetes.csv",
-          status: "succeeded",
+          status: "queued",
           stage: null,
-          options: { max_trials: 10 },
+          options: { max_trials: 10, time_budget: 300, seed: 0 },
           main_metric: null,
           created_utc: "2026-12-27T07:00:00Z",
-          started_utc: "2026-12-27T07:00:01Z",
-          finished_utc: "2026-12-27T07:00:10Z",
+          started_utc: null,
+          finished_utc: null,
           error: null,
         }),
       ),

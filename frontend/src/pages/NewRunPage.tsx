@@ -59,7 +59,7 @@ export function NewRunPage() {
 
   const [target, setTarget] = useState("");
   const [task, setTask] = useState<TaskLiteral | "">("");
-  const [maxTrials, setMaxTrials] = useState("30");
+  const [maxTrials, setMaxTrials] = useState("10");
   const [timeBudget, setTimeBudget] = useState("300");
   const [seed, setSeed] = useState("0");
   const [warmStart, setWarmStart] = useState(false);
@@ -495,6 +495,9 @@ export function NewRunPage() {
                     className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 disabled:cursor-not-allowed"
                   />
                   Local LLM planner
+                  <span className="text-xs text-slate-500">
+                    (uses the local LLM, adds several minutes)
+                  </span>
                 </label>
 
                 <label
@@ -511,6 +514,9 @@ export function NewRunPage() {
                     className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 disabled:cursor-not-allowed"
                   />
                   LLM-rewritten report summary
+                  <span className="text-xs text-slate-500">
+                    (uses the local LLM, adds several minutes)
+                  </span>
                 </label>
 
                 {ollamaNote && (
