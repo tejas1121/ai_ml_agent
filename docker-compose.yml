@@ -1,0 +1,28 @@
+services:
+  app:
+    build: .
+    ports:
+      - "8000:8000"
+    environment:
+      AUTOPILOT_OLLAMA_URL: ${AUTOPILOT_OLLAMA_URL:-http://host.docker.internal:11434}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - tabagent_runtime:/app/runtime
+      - tabagent_results_demo:/app/results/demo
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:latest
+    profiles:
+      - ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - tabagent_ollama:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  tabagent_runtime:
+  tabagent_results_demo:
+  tabagent_ollama:
