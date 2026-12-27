@@ -41,7 +41,15 @@ export function formatPercent(fraction: number | null | undefined, digits = 1): 
   return `${(fraction * 100).toFixed(digits)}%`;
 }
 
-export function formatDateTime(iso: string | null | undefined): string {
+export interface DateTimeFormatOptions {
+  locale?: string | string[];
+  timeZone?: string;
+}
+
+export function formatDateTime(
+  iso: string | null | undefined,
+  options: DateTimeFormatOptions = {},
+): string {
   if (!iso) {
     return "—";
   }
@@ -49,5 +57,7 @@ export function formatDateTime(iso: string | null | undefined): string {
   if (Number.isNaN(date.getTime())) {
     return iso;
   }
-  return date.toLocaleString();
+  return date.toLocaleString(options.locale, {
+    timeZone: options.timeZone,
+  });
 }

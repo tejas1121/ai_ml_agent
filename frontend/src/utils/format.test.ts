@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatPercent, formatSigFigs } from "./format";
+import { formatDateTime, formatPercent, formatSigFigs } from "./format";
 
 describe("formatSigFigs", () => {
   it("rounds float values and float strings to 4 significant digits", () => {
@@ -27,5 +27,19 @@ describe("formatPercent", () => {
   it("formats fractions as percentages", () => {
     expect(formatPercent(0.254)).toBe("25.4%");
     expect(formatPercent(null)).toBe("—");
+  });
+});
+
+describe("formatDateTime", () => {
+  const timestamp = "2026-12-27T07:00:00Z";
+
+  it("formats the same timestamp in UTC/en-US", () => {
+    expect(formatDateTime(timestamp, { locale: "en-US", timeZone: "UTC" }))
+      .toBe("12/27/2026, 7:00:00 AM");
+  });
+
+  it("formats the same timestamp in Asia/Kolkata/en-IN", () => {
+    expect(formatDateTime(timestamp, { locale: "en-IN", timeZone: "Asia/Kolkata" }))
+      .toBe("27/12/2026, 12:30:00 pm");
   });
 });
