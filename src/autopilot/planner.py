@@ -8,6 +8,7 @@ import math
 import re
 import time
 from dataclasses import dataclass, replace
+from itertools import combinations
 from typing import Any, Callable, Mapping
 
 from sklearn.base import clone
@@ -34,12 +35,30 @@ DEFAULT_TIME_BUDGET = 900.0
 DEFAULT_IMPROVEMENT_MARGIN = 0.002
 MAX_REPAIRS = 2
 MAX_DUPLICATES = 3                     # stop after this many repeats, consecutive or not
+MAX_ENUM_VALUES = 200                  # list integer ranges up to this size in the schema
 SIGNATURE_DIGITS = 4                   # floats equal to this many digits are the same setting
 TEMPERATURE = 0.2
 MAX_FEATURE_INTERACTIONS = 32
 MAX_TEXT_FEATURES = 1000
 MAX_RAW_RESPONSE_LENGTH = 1000
 PLANNER_NUM_CTX = 8192
+FEATURE_SCHEMA_FIELDS: dict[str, dict[str, Any]] = {
+    "date_extras": {"type": "boolean"},
+    "text_statistics": {"type": "boolean"},
+    "frequency_encoding": {"type": "boolean"},
+    "interactions": {"type": "boolean"},
+    "max_interactions": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": MAX_FEATURE_INTERACTIONS,
+    },
+    "text_max_features": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": MAX_TEXT_FEATURES,
+    },
+    "scale": {"enum": [False, True, *SCALE_METHODS]},
+}
 
 
 class PlannerActionError(ValueError):
@@ -178,11 +197,63 @@ def _object_schema(
     }
 
 
-def _parameter_schema(family: str, model: ZooModel) -> dict[str, Any]:
-    specs = parameter_schema_fields(family, model)
-    schema = _object_schema(specs, [])
-    schema["minProperties"] = 1
-    return schema
+def _finite_values(rule: dict[str, Any]) -> list[Any] | None:
+    """List every value a schema rule allows, or None if there are too many."""
+    if "const" in rule:
+        return [rule["const"]]
+    if "enum" in rule:
+        return list(rule["enum"])
+    if rule["type"] == "boolean":
+        return [False, True]
+    if rule["type"] == "integer":
+        # Every integer search range starts on its step grid.
+        values = range(rule["minimum"], rule["maximum"] + 1, rule.get("multipleOf", 1))
+        return list(values) if len(values) <= MAX_ENUM_VALUES else None
+    return None
+
+
+def _new_settings_schema(
+    fields: dict[str, dict[str, Any]], is_known: Callable[[str, Any], bool]
+) -> dict[str, Any] | None:
+    """Require at least one setting that is not known to repeat a candidate.
+
+    Each variant requires one field, limited to values that give a new candidate
+    when changed alone; the other fields stay optional and unrestricted. A tried
+    value therefore remains available in combination with a new one. Constrained
+    decoding does not support ``not``, so allowed values are listed instead.
+    Continuous settings and repeated combinations are left to the check that
+    runs before evaluation. Returns None when no field has a new value left.
+    """
+    variants = []
+    for name, rule in fields.items():
+        values = _finite_values(rule)
+        if values is not None:
+            values = [value for value in values if not is_known(name, value)]
+            if not values:
+                continue
+            rule = {"enum": values}
+        variants.append(_object_schema({**fields, name: rule}, [name]))
+    return {"anyOf": variants} if variants else None
+
+
+def _parameter_schema(
+    model: ZooModel, is_known: Callable[[ZooModel], bool]
+) -> dict[str, Any] | None:
+    def known(name: str, value: Any) -> bool:
+        estimator = clone(model.estimator).set_params(**{name: value})
+        return is_known(replace(model, estimator=estimator))
+
+    return _new_settings_schema(parameter_schema_fields(model.name, model), known)
+
+
+def _feature_schema(
+    model: ZooModel, is_known: Callable[[ZooModel], bool]
+) -> dict[str, Any] | None:
+    def known(name: str, value: Any) -> bool:
+        config = replace(model.config, **{name: value})
+        return is_known(replace(model, feature_config=config))
+
+    return _new_settings_schema(FEATURE_SCHEMA_FIELDS, known)
 
 
 def parameter_schema_fields(
@@ -217,78 +288,64 @@ def _proposal_schema(
     family_results: Mapping[str, CVResult],
     current: PlannerCandidate,
     allow_ensemble: bool,
-) -> dict[str, Any]:
-    families = sorted(family_results)
-    change_model_schemas = []
-    for family in families:
-        family_rule = {"const": family}
-        no_parameters = _object_schema(
-            {
-                "type": {"const": "change_model"},
-                "family": family_rule,
-            },
-            ["type", "family"],
-        )
-        with_parameters = _object_schema(
-            {
-                "type": {"const": "change_model"},
-                "family": family_rule,
-                "parameters": _parameter_schema(
-                    family, family_results[family].model
-                ),
-            },
-            ["type", "family", "parameters"],
-        )
-        change_model_schemas.extend((no_parameters, with_parameters))
+    is_known: Callable[[list[ZooModel]], bool] = lambda _models: False,
+) -> dict[str, Any] | None:
+    """Describe the allowed actions, leaving out those ``is_known`` recognises.
 
-    changes = _object_schema(
-        {
-            "date_extras": {"type": "boolean"},
-            "text_statistics": {"type": "boolean"},
-            "frequency_encoding": {"type": "boolean"},
-            "interactions": {"type": "boolean"},
-            "max_interactions": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": MAX_FEATURE_INTERACTIONS,
-            },
-            "text_max_features": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": MAX_TEXT_FEATURES,
-            },
-            "scale": {"enum": [False, True, *SCALE_METHODS]},
-        },
-        [],
-    )
-    changes["minProperties"] = 1
-    action_schemas: list[dict[str, Any]] = [
-        *change_model_schemas,
-        _object_schema(
-            {
-                "type": {"const": "change_features"},
-                "family": {"enum": families},
-                "changes": changes,
-            },
-            ["type", "family", "changes"],
-        ),
-    ]
+    Returns None when no action could give a new candidate.
+    """
+    families = sorted(family_results)
+    action_schemas: list[dict[str, Any]] = []
+
+    def add_action(properties: dict[str, Any]) -> None:
+        action_schemas.append(_object_schema(properties, list(properties)))
+
+    def single(model: ZooModel) -> bool:
+        return is_known([model])
+
+    for family in families:
+        model = family_results[family].model
+        change_model = {"type": {"const": "change_model"}, "family": {"const": family}}
+        if not single(model):
+            add_action(change_model)
+        parameters = _parameter_schema(model, single)
+        if parameters is not None:
+            add_action({**change_model, "parameters": parameters})
+    for family in families:
+        changes = _feature_schema(family_results[family].model, single)
+        if changes is not None:
+            add_action(
+                {
+                    "type": {"const": "change_features"},
+                    "family": {"const": family},
+                    "changes": changes,
+                }
+            )
 
     if allow_ensemble:
         if len(current.models) > 1:
-            for member in current.models:
-                action_schemas.append(
-                    _object_schema(
+            for index, member in enumerate(current.models):
+
+                def with_member(model: ZooModel, index: int = index) -> bool:
+                    models = list(current.models)
+                    models[index] = model
+                    return is_known(models)
+
+                parameters = _parameter_schema(member, with_member)
+                if parameters is not None:
+                    add_action(
                         {
                             "type": {"const": "modify_member"},
                             "member": {"const": member.name},
-                            "parameters": _parameter_schema(member.name, member),
-                        },
-                        ["type", "member", "parameters"],
+                            "parameters": parameters,
+                        }
                     )
-                )
-        action_schemas.append(
-            _object_schema(
+        if any(
+            not is_known([family_results[name].model for name in members])
+            for size in (2, 3)
+            for members in combinations(families, size)
+        ):
+            add_action(
                 {
                     "type": {"const": "ensemble"},
                     "members": {
@@ -298,11 +355,11 @@ def _proposal_schema(
                         "maxItems": 3,
                         "uniqueItems": True,
                     },
-                },
-                ["type", "members"],
+                }
             )
-        )
 
+    if not action_schemas:
+        return None
     return _object_schema(
         {
             "hypothesis": {
@@ -866,6 +923,17 @@ def run_planner(
     stop_reason = ""
     llm_model = getattr(client, "model", None) if client is not None else None
 
+    def is_known(signature: str) -> bool:
+        """Tell whether proposing this candidate again would be a duplicate."""
+        if signature in failed:
+            return True
+        known = evaluated.get(signature)
+        # A known candidate is still useful if it beats the incumbent, for
+        # example a family model that scores above the ensemble.
+        return known is not None and not _beats(
+            known.cv.mean, current.cv.mean, metric.higher_is_better, improvement_margin
+        )
+
     def remaining_time() -> float | None:
         if time_budget is None:
             return None
@@ -908,8 +976,21 @@ def run_planner(
                         stop_reason = str(error)
                         break
                     response_schema = _proposal_schema(
-                        family_candidates, current, allow_ensemble
+                        family_candidates,
+                        current,
+                        allow_ensemble,
+                        lambda models: is_known(_candidate_signature(models)),
                     )
+                    if response_schema is None:
+                        if not repair:  # nothing was proposed in this iteration
+                            iterations_used = iteration - 1
+                        stop_status = "exhausted"
+                        stop_reason = (
+                            "Planner stopped because no untried settings remain "
+                            "for any model family."
+                        )
+                        progress(stop_reason)
+                        break
                     messages = _make_prompt(
                         data,
                         leaderboard_summary,
@@ -1028,17 +1109,7 @@ def run_planner(
 
                     signature = _candidate_signature(candidate_models)
                     proposed_candidate = evaluated.get(signature)
-                    # A known candidate is still useful if it beats the incumbent,
-                    # for example a family model that scores above the ensemble.
-                    if signature in failed or (
-                        proposed_candidate is not None
-                        and not _beats(
-                            proposed_candidate.cv.mean,
-                            current.cv.mean,
-                            metric.higher_is_better,
-                            improvement_margin,
-                        )
-                    ):
+                    if is_known(signature):
                         duplicates += 1
                         repeated = signature in duplicate_signatures
                         duplicate_signatures.add(signature)

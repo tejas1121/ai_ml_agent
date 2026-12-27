@@ -590,9 +590,10 @@ def test_structured_schema_allows_nonempty_partial_parameter_objects():
 
     assert parameter_schemas
     for parameter_schema in parameter_schemas:
-        assert parameter_schema["required"] == []
-        assert parameter_schema["minProperties"] == 1
-        assert parameter_schema["additionalProperties"] is False
+        for variant in parameter_schema["anyOf"]:
+            assert len(variant["required"]) == 1
+            assert len(variant["properties"]) >= len(variant["required"])
+            assert variant["additionalProperties"] is False
 
 
 class CountingProvider:
@@ -996,3 +997,203 @@ def test_duplicate_count_and_no_op_rate_are_saved_with_the_run(
     assert "duplicate rate" in result.leaderboard.to_text()
     html = build_report(tmp_path).read_text(encoding="utf-8")
     assert f"Duplicate proposals: {len(duplicates)} of {len(saved['attempts'])}" in html
+
+
+def schema_allows(schema, value):
+    """Check a value against the JSON Schema subset the planner uses."""
+    if "anyOf" in schema or "oneOf" in schema:
+        options = schema.get("anyOf") or schema["oneOf"]
+        return any(schema_allows(option, value) for option in options)
+    if "const" in schema:
+        return value == schema["const"]
+    if "enum" in schema:
+        return any(type(value) is type(item) and value == item for item in schema["enum"])
+    if schema["type"] == "object":
+        return (
+            isinstance(value, dict)
+            and set(schema["required"]) <= set(value) <= set(schema["properties"])
+            and all(
+                schema_allows(schema["properties"][name], item)
+                for name, item in value.items()
+            )
+        )
+    if schema["type"] == "boolean":
+        return type(value) is bool
+    if schema["type"] == "array":
+        return all(schema_allows(schema["items"], item) for item in value)
+    return schema["minimum"] <= value <= schema["maximum"]
+
+
+def allows_action(call, action):
+    return schema_allows(call[1]["format"]["properties"]["action"], action)
+
+
+def forest_action(**parameters):
+    return {"type": "change_model", "family": "extra_trees", "parameters": parameters}
+
+
+def test_schema_excludes_tuned_tried_and_failed_values(monkeypatch):
+    def cv(model, _data, before_fold=None):
+        if model.estimator.n_estimators == 300:
+            raise RuntimeError("controlled CV failure")
+        return CVResult(
+            model, [0.5] * 3, [0.5] * 3, [np.zeros((2, 2))] * 3, 0.01
+        )
+
+    monkeypatch.setattr(planner, "cross_validate_model", cv)
+    data, selected, initial, results = candidates()
+    results["extra_trees"].model.estimator.set_params(
+        n_estimators=400, min_samples_leaf=2
+    )
+    results["extra_trees"].scores = [0.55] * 3
+    client = MockLLM(
+        [
+            forest_proposal(n_estimators=200),
+            forest_proposal(n_estimators=300),
+            forest_proposal(n_estimators=100),
+        ]
+    )
+    planner.run_planner(
+        data, selected, initial, results, "", [], warm_start_enabled=False,
+        iterations=2, time_budget=None, allow_ensemble=False, client=client,
+    )
+
+    first, second, third = client.calls
+    assert not allows_action(first, forest_action(n_estimators=400))  # tuned value
+    assert allows_action(first, forest_action(n_estimators=200))
+    assert not allows_action(second, forest_action(n_estimators=200))  # tried
+    assert not allows_action(
+        second, forest_action(n_estimators=200, min_samples_leaf=2)
+    )
+    assert allows_action(third, forest_action(n_estimators=100))
+    assert not allows_action(third, forest_action(n_estimators=300))  # failed
+    # A tried value stays available together with a new one.
+    assert allows_action(third, forest_action(n_estimators=200, min_samples_leaf=5))
+    assert not allows_action(third, {"type": "change_model", "family": "extra_trees"})
+
+
+def test_schema_keeps_a_known_model_that_beats_the_incumbent():
+    client = MockLLM([proposal({"type": "change_model", "family": "extra_trees"})])
+    execute(client)
+    call = client.calls[0]
+    assert allows_action(call, {"type": "change_model", "family": "extra_trees"})
+    assert not allows_action(
+        call, {"type": "change_model", "family": "logistic_regression"}
+    )
+
+
+def test_schema_excludes_tried_and_unchanged_feature_settings(monkeypatch):
+    count_cv(monkeypatch)
+
+    def change(**changes):
+        return {"type": "change_features", "family": "extra_trees", "changes": changes}
+
+    client = MockLLM(
+        [proposal(change(interactions=False)), forest_proposal(n_estimators=200)]
+    )
+    data, selected, initial, results = candidates()
+    results["extra_trees"].scores = [0.55] * 3
+    planner.run_planner(
+        data, selected, initial, results, "", [], warm_start_enabled=False,
+        iterations=2, time_budget=None, allow_ensemble=False, client=client,
+    )
+
+    first, second = client.calls
+    assert allows_action(first, change(interactions=False))
+    assert not allows_action(first, change(interactions=True))  # already the setting
+    assert not allows_action(second, change(interactions=False))
+    assert allows_action(second, change(interactions=False, date_extras=False))
+
+
+def test_schema_excludes_unchanged_member_values():
+    _, _, _, results = candidates()
+    current = _ensemble_candidate(results, ["logistic_regression", "extra_trees"])
+    leaf = current.models[1].estimator.min_samples_leaf
+    schema = planner._proposal_schema(
+        results,
+        current,
+        True,
+        lambda models: planner._candidate_signature(models) == current.signature,
+    )["properties"]["action"]
+
+    def modify(value):
+        return {
+            "type": "modify_member",
+            "member": "extra_trees",
+            "parameters": {"min_samples_leaf": value},
+        }
+
+    assert not schema_allows(schema, modify(leaf))
+    assert schema_allows(schema, modify(leaf + 1))
+
+
+def _run_with_tiny_space(monkeypatch, client, *, highest, iterations):
+    """Offer one family whose only setting is n_estimators from 100 to ``highest``."""
+    monkeypatch.setattr(
+        planner,
+        "parameter_space",
+        lambda _name, _estimator: {
+            "n_estimators": {"type": "integer", "low": 100, "high": highest, "step": 100}
+        },
+    )
+    monkeypatch.setattr(planner, "FEATURE_SCHEMA_FIELDS", {})
+    data, _, _, results = candidates()
+    forest = results["extra_trees"]
+    forest.model.estimator.set_params(n_estimators=100)
+    return forest, planner.run_planner(
+        data, [forest.model], forest, {"extra_trees": forest}, "", [],
+        warm_start_enabled=False, iterations=iterations, time_budget=None,
+        allow_ensemble=True, client=client,
+    )
+
+
+def test_planner_stops_cleanly_when_no_untried_values_remain(monkeypatch):
+    evaluated = count_cv(monkeypatch)
+    client = MockLLM([forest_proposal(n_estimators=200)])
+
+    forest, outcome = _run_with_tiny_space(
+        monkeypatch, client, highest=200, iterations=6
+    )
+
+    assert len(client.calls) == len(evaluated) == 1  # no call once nothing is left
+    assert statuses(outcome) == ["rejected"]
+    assert outcome.details["status"] == "exhausted"
+    assert "no untried settings remain" in outcome.details["reason"]
+    assert outcome.details["iterations_used"] == 1
+    assert outcome.details["reliability"]["duplicate_proposals"] == 0
+    assert outcome.models == [forest.model]
+    assert outcome.cv is forest
+
+
+def test_exhausted_planner_makes_no_llm_call_and_reports_it(monkeypatch):
+    client = MockLLM([])
+
+    _, outcome = _run_with_tiny_space(monkeypatch, client, highest=100, iterations=3)
+
+    assert client.calls == []
+    assert outcome.details["status"] == "exhausted"
+    assert outcome.details["iterations_used"] == 0
+    assert outcome.details["attempts"] == []
+    assert outcome.details["reliability"]["no_op_rate"] == 0.0
+
+
+def test_exhaustion_keeps_an_improvement_found_earlier(monkeypatch):
+    count_cv(monkeypatch, 0.9)
+    client = MockLLM([forest_proposal(n_estimators=200)])
+
+    _, outcome = _run_with_tiny_space(monkeypatch, client, highest=200, iterations=6)
+
+    assert outcome.details["status"] == "exhausted"
+    assert outcome.details["improved"]
+    assert outcome.models[0].estimator.n_estimators == 200
+
+
+def test_untried_ensembles_keep_the_planner_running():
+    _, _, _, results = candidates()
+    current = _ensemble_candidate(results, ["logistic_regression", "extra_trees"])
+
+    single_known = planner._proposal_schema(
+        results, current, True, lambda models: len(models) == 1
+    )
+    assert single_known is not None
+    assert planner._proposal_schema(results, current, True, lambda _models: True) is not None
