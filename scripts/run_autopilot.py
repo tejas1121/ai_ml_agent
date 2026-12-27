@@ -171,7 +171,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.no_report:
         report_path = build_report(out, llm_report=args.llm_report)
         print(f"Wrote {report_path}")
-    if args.mlflow:
+    if args.mlflow or os.getenv("AUTOPILOT_MLFLOW_TRACKING_URI"):
         from src.autopilot.mlflow_tracking import log_run
 
         tracking_uri = (

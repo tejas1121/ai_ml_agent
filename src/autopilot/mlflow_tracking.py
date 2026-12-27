@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import warnings
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
@@ -15,11 +16,10 @@ EXPERIMENT_NAME = "autopilot"
 
 
 def resolve_tracking_uri(tracking_uri: str) -> str:
-    if tracking_uri.startswith("sqlite:///") and not tracking_uri.startswith("sqlite:////"):
+    if tracking_uri.startswith("sqlite:///runtime/"):
         relative = tracking_uri[len("sqlite:///"):]
         path = Path(relative)
-        if not path.is_absolute():
-            path = PROJECT_ROOT / path
+        path = PROJECT_ROOT / path
         return f"sqlite:///{path.as_posix()}"
     return tracking_uri
 
@@ -30,6 +30,41 @@ def resolve_artifact_location() -> str:
 
 def is_mlflow_enabled(tracking_uri: str | None = None) -> bool:
     return bool(tracking_uri or os.getenv("AUTOPILOT_MLFLOW_TRACKING_URI"))
+
+
+def _skops_trusted_types(pipeline: Any) -> list[str] | None:
+    """Return safe skops trusted types, or None if model logging should be skipped."""
+    try:
+        import skops.io
+
+        buffer = BytesIO()
+        skops.io.dump(pipeline, buffer)
+        untrusted = skops.io.get_untrusted_types(data=buffer.getvalue())
+    except Exception as error:
+        warnings.warn(
+            f"MLflow model logging skipped: could not inspect pipeline types: {error}",
+            RuntimeWarning,
+        )
+        return None
+
+    unsafe = [
+        type_name
+        for type_name in untrusted
+        if not (
+            type_name.startswith("src.autopilot.")
+            or type_name.startswith("sklearn.")
+            or type_name.startswith("numpy.")
+            or type_name.startswith("scipy.")
+        )
+    ]
+    if unsafe:
+        warnings.warn(
+            "MLflow model logging skipped: pipeline contains untrusted types outside "
+            f"src.autopilot.*, sklearn.*, numpy.*, and scipy.*: {unsafe}",
+            RuntimeWarning,
+        )
+        return None
+    return list(untrusted)
 
 
 def log_run(
@@ -106,12 +141,17 @@ def log_run(
                 if artifact.is_file():
                     mlflow.log_artifact(str(artifact), artifact_path="artifacts")
 
-            model_info = mlflow.sklearn.log_model(
-                result.pipeline,
-                artifact_path="model",
-                registered_model_name=model_name,
-                metadata={"data_hash": data_hash},
-            )
+            trusted_types = _skops_trusted_types(result.pipeline)
+            model_info = None
+            if trusted_types is not None:
+                model_info = mlflow.sklearn.log_model(
+                    result.pipeline,
+                    name="model",
+                    registered_model_name=model_name,
+                    serialization_format="skops",
+                    skops_trusted_types=trusted_types,
+                    metadata={"data_hash": data_hash},
+                )
 
         registered_version = getattr(model_info, "registered_model_version", None)
         metadata = {
