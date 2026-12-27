@@ -5,6 +5,7 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
+  LabelList,
   ResponsiveContainer,
   Tooltip,
   XAxis,
@@ -141,6 +142,102 @@ function roundParamValue(value: unknown): unknown {
   return value;
 }
 
+function formatFitTime(seconds: unknown): string {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) {
+    return "—";
+  }
+  if (seconds > 0 && seconds < 0.01) {
+    const milliseconds = seconds * 1000;
+    if (milliseconds < 1) {
+      return "<0.01 s";
+    }
+    return `${Number(milliseconds.toFixed(1))} ms`;
+  }
+  return `${formatSigFigs(seconds, 4)} s`;
+}
+
+function formatParamValue(value: unknown): string {
+  const rounded = roundParamValue(value);
+  if (typeof rounded === "string") {
+    return rounded;
+  }
+  if (typeof rounded === "boolean") {
+    return rounded ? "true" : "false";
+  }
+  if (rounded === null || rounded === undefined) {
+    return "—";
+  }
+  if (typeof rounded === "object") {
+    return JSON.stringify(rounded);
+  }
+  return String(rounded);
+}
+
+function formatParameterLines(parameters: unknown): string[] {
+  if (!parameters || typeof parameters !== "object" || Array.isArray(parameters)) {
+    return [];
+  }
+  return Object.entries(parameters as Record<string, unknown>).map(
+    ([name, value]) => `${name} = ${formatParamValue(value)}`,
+  );
+}
+
+function canonicalProposal(action: unknown): string {
+  const normalize = (value: unknown): unknown => {
+    if (Array.isArray(value)) {
+      return value.map(normalize);
+    }
+    if (value && typeof value === "object") {
+      return Object.fromEntries(
+        Object.keys(value as Record<string, unknown>)
+          .sort()
+          .map((key) => [
+            key,
+            normalize((value as Record<string, unknown>)[key]),
+          ]),
+      );
+    }
+    return value;
+  };
+  return JSON.stringify(normalize(action));
+}
+
+function formatProposal(action: unknown): string {
+  if (!action || typeof action !== "object" || Array.isArray(action)) {
+    return action == null ? "" : formatParamValue(action);
+  }
+  const proposal = action as Record<string, unknown>;
+  const type = typeof proposal.type === "string" ? proposal.type : null;
+  const parameters =
+    proposal.parameters && typeof proposal.parameters === "object"
+      ? (proposal.parameters as Record<string, unknown>)
+      : null;
+
+  if (type === "change_model" && typeof proposal.family === "string") {
+    const parameterLines = formatParameterLines(parameters);
+    return parameterLines.length
+      ? `${proposal.family}: ${parameterLines.join(", ")}`
+      : `${proposal.family}: change model`;
+  }
+  if (type === "modify_member" && typeof proposal.member === "string") {
+    const parameterLines = formatParameterLines(parameters);
+    return parameterLines.length
+      ? `${proposal.member}: ${parameterLines.join(", ")}`
+      : `${proposal.member}: modify member`;
+  }
+  if (type === "ensemble" && Array.isArray(proposal.members)) {
+    return `ensemble: ${proposal.members.map(String).join(", ")}`;
+  }
+  if (type === "change_features") {
+    const lines = formatParameterLines(proposal);
+    return lines.length
+      ? `change features: ${lines.filter((line) => !line.startsWith("type =")).join(", ")}`
+      : "change features";
+  }
+  const lines = formatParameterLines(proposal);
+  return lines.length ? lines.join(", ") : canonicalProposal(action);
+}
+
 function extractValidation(
   explanations: Record<string, unknown> | null | undefined,
 ): ValidationImportance | null {
@@ -200,6 +297,15 @@ function ResultsSection({
 
   const droppedEntries = Object.entries(results.dropped_columns ?? {});
   const chartHeight = Math.max(180, reliableFeatures.length * 32 + 40);
+  const maxShare = reliableFeatures.reduce(
+    (maximum, feature) => Math.max(maximum, feature.share),
+    0,
+  );
+  const chartMax = Math.max(10, Math.ceil(maxShare / 10) * 10);
+  const chartTicks = Array.from(
+    { length: chartMax / 10 + 1 },
+    (_, index) => index * 10,
+  );
   const planner =
     results.planner && typeof results.planner === "object"
       ? (results.planner as Record<string, unknown>)
@@ -352,7 +458,7 @@ function ResultsSection({
                       </td>
                       <td className="whitespace-nowrap px-3 py-2 text-slate-700">
                         {row.fit_seconds != null
-                          ? `${formatSigFigs(row.fit_seconds, 4)} s`
+                          ? formatFitTime(row.fit_seconds)
                           : "—"}
                       </td>
                     </tr>
@@ -385,9 +491,11 @@ function ResultsSection({
                 <CartesianGrid strokeDasharray="3 3" horizontal={false} />
                 <XAxis
                   type="number"
-                  domain={[0, "dataMax"]}
+                  domain={[0, chartMax]}
+                  ticks={chartTicks}
                   unit="%"
                   tick={{ fontSize: 12 }}
+                  tickFormatter={(value) => String(value)}
                 />
                 <YAxis
                   type="category"
@@ -398,7 +506,14 @@ function ResultsSection({
                 <Tooltip
                   formatter={(value) => [`${value}%`, "Share of reliable importance"]}
                 />
-                <Bar dataKey="share" fill="#2563eb" radius={[0, 4, 4, 0]} />
+                <Bar dataKey="share" fill="#2563eb" radius={[0, 4, 4, 0]}>
+                  <LabelList
+                    dataKey="share"
+                    position="right"
+                    formatter={(value) => `${value}%`}
+                    style={{ fill: "#334155", fontSize: 12 }}
+                  />
+                </Bar>
               </BarChart>
             </ResponsiveContainer>
           </div>
@@ -441,14 +556,20 @@ function ResultsSection({
                       {String(entry.trials ?? 0)} trials (
                       {String(entry.failed_trials ?? 0)} failed) · stopped by{" "}
                       {String(entry.stopped_by ?? "—")} ·{" "}
-                      {formatSigFigs(entry.seconds, 3)} s · improved:{" "}
+                      {formatFitTime(entry.seconds)} · improved:{" "}
                       {entry.improved ? "yes" : "no"}
                     </p>
-                    <p className="mt-1 break-words text-xs text-slate-600">
-                      {hasParams
-                        ? `Best parameters: ${JSON.stringify(roundParamValue(params))}`
-                        : "Kept default settings."}
-                    </p>
+                    {hasParams ? (
+                      <div className="mt-1 space-y-0.5 break-words text-xs text-slate-600">
+                        {formatParameterLines(params).map((line) => (
+                          <div key={line}>{line}</div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="mt-1 text-xs text-slate-600">
+                        Kept default settings.
+                      </p>
+                    )}
                   </li>
                 );
               })}
@@ -539,6 +660,31 @@ function ResultsSection({
                         ? (attempt as Record<string, unknown>)
                         : {};
                     const action = proposal.proposal ?? proposal.action;
+                    const proposalText = formatProposal(action);
+                    const signature = canonicalProposal(action);
+                    const previous = (
+                      planner.attempts as unknown[]
+                    )
+                      .slice(0, index)
+                      .map((earlierAttempt) => {
+                        if (!earlierAttempt || typeof earlierAttempt !== "object") {
+                          return null;
+                        }
+                        const earlier = earlierAttempt as Record<string, unknown>;
+                        return canonicalProposal(earlier.proposal ?? earlier.action);
+                      })
+                      .findIndex((earlierSignature) => earlierSignature === signature);
+                    const sameAsIteration =
+                      previous >= 0
+                        ? String(
+                            ((
+                              (planner.attempts as unknown[])[previous] as Record<
+                                string,
+                                unknown
+                              >
+                            ).iteration ?? previous + 1),
+                          )
+                        : null;
                     return (
                       <li
                         key={`${String(proposal.iteration ?? index)}-${index}`}
@@ -546,6 +692,7 @@ function ResultsSection({
                       >
                         <p className="font-medium text-slate-900">
                           Iteration {String(proposal.iteration ?? index + 1)}
+                          {sameAsIteration && ` (same as iteration ${sameAsIteration})`}
                         </p>
                         {typeof proposal.hypothesis === "string" &&
                           proposal.hypothesis && (
@@ -555,7 +702,7 @@ function ResultsSection({
                           )}
                         {action != null && (
                           <p className="mt-1 break-words text-xs text-slate-600">
-                            Proposal: {JSON.stringify(action)}
+                            Proposal: {proposalText}
                           </p>
                         )}
                         <p className="mt-1 text-xs text-slate-600">
@@ -723,7 +870,7 @@ export function JobPage() {
 
         <ol
           aria-label="Pipeline stages"
-          className="mt-4 grid gap-2 sm:grid-cols-3 lg:grid-cols-6"
+          className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4 xl:grid-cols-7"
         >
           {steps.map((step, index) => {
             const done =

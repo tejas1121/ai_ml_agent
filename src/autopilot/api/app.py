@@ -66,7 +66,7 @@ from src.autopilot.api.store import (
 from src.autopilot.automl import prepare_table
 from src.autopilot.explain import _reliability_warning
 from src.autopilot.inspect import infer_columns
-from src.autopilot.report import _summary_warning
+from src.autopilot.report import _summary_warning, deduplicate_run_warnings
 
 
 def _check_ollama(url: str) -> OllamaStatus:
@@ -531,7 +531,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "tuning": run_data.get("tuning") or [],
             "ensemble": run_data.get("ensemble"),
             "explanations": explanations,
-            "warnings": run_data.get("warnings") or [],
+            "warnings": deduplicate_run_warnings(run_data),
             "dropped_columns": run_data.get("columns_dropped") or {},
             "rows_received": run_data.get("rows_received"),
             "train_rows": run_data.get("train_rows"),

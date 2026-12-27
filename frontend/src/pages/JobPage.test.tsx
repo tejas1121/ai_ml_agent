@@ -156,7 +156,7 @@ describe("JobPage", () => {
               stopped_by: "trial limit",
               trials: 10,
               failed_trials: 0,
-              seconds: 1.2345,
+              seconds: 0.0042,
               improved: true,
               best_parameters: { alpha: 0.123456 },
             },
@@ -190,7 +190,8 @@ describe("JobPage", () => {
     expect(screen.getByText("selected")).toBeInTheDocument();
     expect(screen.getByText("Mild outliers detected.")).toBeInTheDocument();
     expect(screen.getByText(/ID-like column/i)).toBeInTheDocument();
-    expect(screen.getByText(/0\.1235/)).toBeInTheDocument();
+    expect(screen.getByText("alpha = 0.1235")).toBeInTheDocument();
+    expect(screen.getByText(/4\.2 ms/)).toBeInTheDocument();
 
     const reportLink = screen.getByRole("link", { name: "Open full report" });
     expect(reportLink).toHaveAttribute("target", "_blank");
@@ -254,6 +255,14 @@ describe("JobPage", () => {
                 status: "accepted",
                 accepted: true,
               },
+              {
+                iteration: 2,
+                hypothesis: "Repeat the same proposal.",
+                proposal: { n_estimators: 300 },
+                cv_score: 0.77,
+                status: "rejected",
+                accepted: false,
+              },
             ],
           },
           llm_report: {
@@ -274,6 +283,8 @@ describe("JobPage", () => {
     expect(screen.getByText(/Improved: yes/i)).toBeInTheDocument();
     expect(screen.getByText("Iteration 1")).toBeInTheDocument();
     expect(screen.getByText("Try a deeper forest.")).toBeInTheDocument();
+    expect(screen.getAllByText(/n_estimators = 300/)).toHaveLength(2);
+    expect(screen.getByText(/same as iteration 1/)).toBeInTheDocument();
     expect(screen.getByText(/Accepted: yes/i)).toBeInTheDocument();
     expect(screen.getByText("LLM-written report")).toBeInTheDocument();
     expect(screen.getByText(/Fell back to the template/i)).toBeInTheDocument();

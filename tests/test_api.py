@@ -335,6 +335,66 @@ def test_results_include_planner_warm_start_and_llm_report_status(tmp_path):
     assert "could not be verified" in results["llm_report"]["fallback_reason"]
 
 
+def test_results_deduplicate_and_reword_leakage_warnings(tmp_path):
+    settings = _make_settings(tmp_path)
+    init_db(settings.db_path)
+    ds_id = "99999999-9999-4999-8999-999999999999"
+    job_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    out_dir = settings.results_dir / job_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+    create_dataset(
+        settings.db_path,
+        dataset_id=ds_id,
+        filename="warnings.csv",
+        stored_path=settings.upload_dir / f"{ds_id}.csv",
+        extension=".csv",
+        size_bytes=10,
+        columns=["age", "target"],
+    )
+    create_job(
+        settings.db_path,
+        job_id=job_id,
+        dataset_id=ds_id,
+        source_file_name="warnings.csv",
+        options={"max_trials": 1},
+        output_dir=out_dir,
+    )
+    from src.autopilot.api.store import update_job, utc_now
+
+    update_job(settings.db_path, job_id, status="succeeded", finished_utc=utc_now())
+    leakage = (
+        "Column 'churned_flag' predicts the target almost perfectly on its own "
+        "(score 1.000). It was dropped as likely leakage; "
+        "pass keep_columns=['churned_flag'] if it is a genuine feature."
+    )
+    run_payload = {
+        "source_file_name": "warnings.csv",
+        "target": "target",
+        "task": "binary",
+        "selected": "ridge",
+        "selection_metric": "roc_auc",
+        "cv": {"roc_auc": 0.7},
+        "test": {"roc_auc": 0.68},
+        "tuning": [],
+        "warnings": [leakage, "Column 'age' is 40% missing.", "Column 'age' is 40% missing."],
+        "columns_dropped": {},
+        "dataset_report": {
+            "quality_report": {
+                "missing_percent_by_column": {"age": 40.0},
+                "warnings": ["Column 'age' is 40% missing."],
+            }
+        },
+    }
+    (out_dir / "run.json").write_text(json.dumps(run_payload), encoding="utf-8")
+
+    with TestClient(create_app(settings)) as client:
+        results = client.get(f"/api/jobs/{job_id}/results").json()
+
+    assert len(results["warnings"]) == 1
+    assert "excluded to reduce target leakage" in results["warnings"][0]
+    assert "keep_columns" not in results["warnings"][0]
+
+
 def test_results_llm_report_is_null_without_report_status(tmp_path):
     settings = _make_settings(tmp_path)
     init_db(settings.db_path)

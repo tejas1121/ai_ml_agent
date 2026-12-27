@@ -255,6 +255,61 @@ def _summary(
     return _section("Summary", details, "summary")
 
 
+def web_warning(warning: str) -> str:
+    """Reword implementation-facing warnings for web and report readers."""
+    lowered = warning.casefold()
+    match = re.search(r"Column ([\"'])(.*?)\1 predicts the target almost perfectly", warning)
+    if "predicts the target almost perfectly" in lowered and match:
+        column = match.group(2)
+        score_match = re.search(r"\bscore ([0-9.]+)", warning)
+        score_text = (
+            f" (score {score_match.group(1)})"
+            if score_match
+            else ""
+        )
+        return (
+            f"Column '{column}' appears to predict the target almost perfectly"
+            f"{score_text}. It was excluded to reduce target leakage."
+        )
+    return warning
+
+
+def deduplicate_run_warnings(run: dict[str, Any]) -> list[str]:
+    """Deduplicate saved run warnings and remove duplicate missing-column entries."""
+    profile = run.get("dataset_report", {})
+    quality = profile.get("quality_report") or {} if isinstance(profile, dict) else {}
+    missing_columns = (
+        quality.get("missing_percent_by_column", {})
+        if isinstance(quality, dict)
+        else {}
+    )
+
+    def missing_warning_is_covered(warning: str) -> bool:
+        match = re.search(r"""Column\s+(['"])(.*?)\1\s+is\b""", warning, re.IGNORECASE)
+        return bool(
+            "missing" in warning.casefold()
+            and match
+            and match.group(2) in missing_columns
+            and float(missing_columns[match.group(2)] or 0) > 0
+        )
+
+    warnings = [
+        *((run.get("warnings") or []) if isinstance(run.get("warnings"), list) else []),
+        *((quality.get("warnings") or []) if isinstance(quality, dict) and isinstance(quality.get("warnings"), list) else []),
+    ]
+    seen: set[str] = set()
+    deduplicated: list[str] = []
+    for warning in warnings:
+        text = str(warning)
+        if missing_warning_is_covered(text):
+            continue
+        text = web_warning(text)
+        if text not in seen:
+            seen.add(text)
+            deduplicated.append(text)
+    return deduplicated
+
+
 def _quality_handling(warning: str, target: str) -> str:
     lowered = warning.casefold()
     if "missing" in lowered:
@@ -323,17 +378,7 @@ def _data_section(run: dict[str, Any]) -> str:
 
     missing_columns = quality.get("missing_percent_by_column", {})
 
-    def warning_is_covered_by_missing_table(warning: str) -> bool:
-        match = re.search(r"""Column\s+(['"])(.*?)\1\s+is\b""", warning, re.IGNORECASE)
-        return bool(
-            "missing" in warning.casefold()
-            and match
-            and match.group(2) in missing_columns
-            and float(missing_columns[match.group(2)]) > 0
-        )
-
-    warnings = list(dict.fromkeys([*(run.get("warnings") or []), *(quality.get("warnings") or [])]))
-    warnings = [warning for warning in warnings if not warning_is_covered_by_missing_table(warning)]
+    warnings = deduplicate_run_warnings(run)
     warning_items = [
         f"<strong>{_escape(warning)}</strong><br>"
         f"<span class=\"muted\">Handling: "

@@ -268,6 +268,26 @@ def test_template_report_writes_not_requested_status(tmp_path):
     }
 
 
+def test_web_warning_rewording_and_deduplication():
+    leakage = (
+        "Column 'churned_flag' predicts the target almost perfectly on its own "
+        "(score 1.000). It was dropped as likely leakage; "
+        "pass keep_columns=['churned_flag'] if it is a genuine feature."
+    )
+    run = {
+        "warnings": [leakage, leakage],
+        "dataset_report": {
+            "quality_report": {"missing_percent_by_column": {}, "warnings": []}
+        },
+    }
+
+    warnings = report_module.deduplicate_run_warnings(run)
+
+    assert len(warnings) == 1
+    assert "excluded to reduce target leakage" in warnings[0]
+    assert "keep_columns" not in warnings[0]
+
+
 def test_empty_tuning_parameters_are_reported_as_default_settings(tmp_path):
     run_dir = _saved_run(tmp_path, "binary")
     run_json = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
