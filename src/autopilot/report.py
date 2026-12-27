@@ -275,38 +275,34 @@ def web_warning(warning: str) -> str:
 
 
 def deduplicate_run_warnings(run: dict[str, Any]) -> list[str]:
-    """Deduplicate saved run warnings and remove duplicate missing-column entries."""
+    """Deduplicate saved run warnings without dropping column-specific findings."""
     profile = run.get("dataset_report", {})
     quality = profile.get("quality_report") or {} if isinstance(profile, dict) else {}
-    missing_columns = (
-        quality.get("missing_percent_by_column", {})
-        if isinstance(quality, dict)
-        else {}
-    )
-
-    def missing_warning_is_covered(warning: str) -> bool:
-        match = re.search(r"""Column\s+(['"])(.*?)\1\s+is\b""", warning, re.IGNORECASE)
-        return bool(
-            "missing" in warning.casefold()
-            and match
-            and match.group(2) in missing_columns
-            and float(missing_columns[match.group(2)] or 0) > 0
-        )
 
     warnings = [
         *((run.get("warnings") or []) if isinstance(run.get("warnings"), list) else []),
         *((quality.get("warnings") or []) if isinstance(quality, dict) and isinstance(quality.get("warnings"), list) else []),
     ]
-    seen: set[str] = set()
-    deduplicated: list[str] = []
+    missing_by_column: dict[str, str] = {}
+    other: list[str] = []
     for warning in warnings:
         text = str(warning)
-        if missing_warning_is_covered(text):
-            continue
         text = web_warning(text)
-        if text not in seen:
-            seen.add(text)
-            deduplicated.append(text)
+        match = re.search(
+            r"""Column\s+(['"])(.*?)\1\s+is\s+[^.]*\bmissing\b""",
+            text,
+            re.IGNORECASE,
+        )
+        if match:
+            column = match.group(2)
+            previous = missing_by_column.get(column)
+            if previous is None or len(text) > len(previous):
+                missing_by_column[column] = text
+            continue
+        if text not in other:
+            other.append(text)
+
+    deduplicated = [*missing_by_column.values(), *other]
     return deduplicated
 
 

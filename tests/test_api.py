@@ -219,6 +219,9 @@ def test_results_reliability_and_jobs_list_main_metric(tmp_path):
     from src.autopilot.api.store import update_job, utc_now
 
     update_job(settings.db_path, job_id, status="succeeded", finished_utc=utc_now())
+    informative_age_warning = (
+        "Column 'age' is 40% missing; missing-value indicators will be added."
+    )
     run_payload = {
         "source_file_name": "noisy.csv",
         "target": "target",
@@ -367,6 +370,9 @@ def test_results_deduplicate_and_reword_leakage_warnings(tmp_path):
         "(score 1.000). It was dropped as likely leakage; "
         "pass keep_columns=['churned_flag'] if it is a genuine feature."
     )
+    informative_age_warning = (
+        "Column 'age' is 40% missing; missing-value indicators will be added."
+    )
     run_payload = {
         "source_file_name": "warnings.csv",
         "target": "target",
@@ -376,7 +382,11 @@ def test_results_deduplicate_and_reword_leakage_warnings(tmp_path):
         "cv": {"roc_auc": 0.7},
         "test": {"roc_auc": 0.68},
         "tuning": [],
-        "warnings": [leakage, "Column 'age' is 40% missing.", "Column 'age' is 40% missing."],
+        "warnings": [
+            leakage,
+            informative_age_warning,
+            "Column 'age' is 40% missing.",
+        ],
         "columns_dropped": {},
         "dataset_report": {
             "quality_report": {
@@ -390,9 +400,16 @@ def test_results_deduplicate_and_reword_leakage_warnings(tmp_path):
     with TestClient(create_app(settings)) as client:
         results = client.get(f"/api/jobs/{job_id}/results").json()
 
-    assert len(results["warnings"]) == 1
-    assert "excluded to reduce target leakage" in results["warnings"][0]
-    assert "keep_columns" not in results["warnings"][0]
+    assert len(results["warnings"]) == 2
+    leakage_warnings = [
+        warning for warning in results["warnings"] if "target leakage" in warning
+    ]
+    age_warnings = [
+        warning for warning in results["warnings"] if "age" in warning and "missing" in warning
+    ]
+    assert len(leakage_warnings) == 1
+    assert "keep_columns" not in leakage_warnings[0]
+    assert age_warnings == [informative_age_warning]
 
 
 def test_results_llm_report_is_null_without_report_status(tmp_path):

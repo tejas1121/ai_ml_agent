@@ -288,6 +288,28 @@ def test_web_warning_rewording_and_deduplication():
     assert "keep_columns" not in warnings[0]
 
 
+def test_missing_warning_keeps_one_informative_age_warning():
+    informative = (
+        "Column 'age' is 40% missing; missing-value indicators will be added."
+    )
+    shorter = "Column 'age' is 40% missing."
+    run = {
+        "warnings": [informative, shorter],
+        "dataset_report": {
+            "quality_report": {
+                "missing_percent_by_column": {"age": 40.0},
+                "warnings": [shorter],
+            }
+        },
+    }
+
+    warnings = report_module.deduplicate_run_warnings(run)
+    age_warnings = [warning for warning in warnings if "age" in warning and "missing" in warning]
+
+    assert len(age_warnings) == 1
+    assert age_warnings[0] == informative
+
+
 def test_empty_tuning_parameters_are_reported_as_default_settings(tmp_path):
     run_dir = _saved_run(tmp_path, "binary")
     run_json = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
