@@ -340,6 +340,16 @@ def test_results_include_planner_warm_start_and_llm_report_status(tmp_path):
         ),
         encoding="utf-8",
     )
+    (out_dir / "mlflow.json").write_text(
+        json.dumps(
+            {
+                "run_id": "mlflow-run-123",
+                "registered_model_name": "autopilot-agent",
+                "registered_model_version": "4",
+            }
+        ),
+        encoding="utf-8",
+    )
 
     with TestClient(create_app(settings)) as client:
         results = client.get(f"/api/jobs/{job_id}/results").json()
@@ -348,6 +358,9 @@ def test_results_include_planner_warm_start_and_llm_report_status(tmp_path):
     assert results["planner"]["improved"] is True
     assert results["planner"]["attempts"][0]["accepted"] is True
     assert results["planner"]["attempts"][1]["status"] == "duplicate"
+    assert results["mlflow_run_id"] == "mlflow-run-123"
+    assert results["mlflow_model_name"] == "autopilot-agent"
+    assert results["mlflow_model_version"] == "4"
     assert results["planner"]["attempts"][1]["duplicate_of"] == "the iteration 1 proposal"
     assert results["planner"]["reliability"] == run_payload["planner"]["reliability"]
     assert results["warm_start"]["status"] == "ready"

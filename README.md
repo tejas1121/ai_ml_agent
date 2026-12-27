@@ -11,6 +11,28 @@ Study of LLM Agents for Tabular AutoML**.
 GitHub Actions runs the backend and frontend checks on every push and pull
 request. The Docker image is built for pushes to `main` only.
 
+## Model registry (MLflow)
+
+AutoPilot MLflow tracking is disabled by default. Enable it for a CLI run with
+`--mlflow`; without `AUTOPILOT_MLFLOW_TRACKING_URI`, the CLI stores tracking
+metadata in `sqlite:///runtime/mlflow.db` and artifacts in `runtime/mlartifacts`.
+Set `AUTOPILOT_MLFLOW_TRACKING_URI` to use another tracking database or server.
+
+The tracked run records seed, trial limit, task, target and options, CV/test
+metrics, and the report, leaderboard and run JSON artifacts. The selected
+pipeline is registered as `autopilot-<dataset-stem>`.
+
+In Docker Compose, start the MLflow UI with:
+
+```powershell
+docker compose --profile mlflow up
+```
+
+The UI is available at `http://localhost:5000` and shares the named runtime
+volume's SQLite backend and artifact directory. Set
+`AUTOPILOT_MLFLOW_TRACKING_URI=sqlite:///app/runtime/mlflow.db` in the app
+environment to enable tracking inside Docker.
+
 ## Results at a glance
 
 Mean held-out test AUC over 8 datasets × 3 seeds (see

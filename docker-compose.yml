@@ -5,7 +5,7 @@ services:
       - "8000:8000"
     environment:
       AUTOPILOT_OLLAMA_URL: ${AUTOPILOT_OLLAMA_URL:-http://host.docker.internal:11434}
-      AUTOPILOT_MLFLOW_TRACKING_URI: ${AUTOPILOT_MLFLOW_TRACKING_URI:-sqlite:///app/runtime/mlflow.db}
+      AUTOPILOT_MLFLOW_TRACKING_URI: ${AUTOPILOT_MLFLOW_TRACKING_URI:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
