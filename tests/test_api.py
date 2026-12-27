@@ -666,7 +666,7 @@ def test_real_process_pool_lifecycle(tmp_path):
     with TestClient(create_app(settings)) as client:
         upload = client.post(
             "/api/datasets",
-            files={"file": ("pool.csv", _classification_csv(55), "text/csv")},
+            files={"file": ("pool.csv", _classification_csv(30), "text/csv")},
         )
         assert upload.status_code == 201
         dataset_id = upload.json()["dataset_id"]
@@ -676,14 +676,14 @@ def test_real_process_pool_lifecycle(tmp_path):
             json={
                 "dataset_id": dataset_id,
                 "max_trials": 1,
-                "time_budget": 30,
+                "time_budget": 10,
                 "seed": 0,
             },
         )
         assert start.status_code == 202
         job_id = start.json()["job_id"]
 
-        deadline = time.monotonic() + 240.0
+        deadline = time.monotonic() + 60.0
         status = start.json()["status"]
         while status in {"queued", "running"} and time.monotonic() < deadline:
             time.sleep(0.2)

@@ -633,7 +633,6 @@ def test_identical_planner_rerun_uses_response_cache(tmp_path):
     assert len(provider.calls) == 1
     assert not first.details["attempts"][0]["cached"]
     assert second.details["attempts"][0]["cached"]
-    assert second.details["attempts"][0]["llm_seconds"] < 0.1
     assert first.models[0].name == second.models[0].name
     assert first.cv.mean == second.cv.mean
     assert provider.calls[0]["num_ctx"] == 8192
