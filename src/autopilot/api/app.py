@@ -8,7 +8,7 @@ import json
 import platform
 import threading
 import uuid
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import CancelledError, Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -63,7 +63,10 @@ from src.autopilot.api.store import (
     update_job,
     utc_now,
 )
+from src.autopilot.automl import prepare_table
+from src.autopilot.explain import _reliability_warning
 from src.autopilot.inspect import infer_columns
+from src.autopilot.report import _summary_warning
 
 
 def _check_ollama(url: str) -> OllamaStatus:
@@ -145,6 +148,53 @@ def _require_succeeded_job(settings: Settings, job_id: str) -> tuple[dict[str, A
     return job, out_dir
 
 
+def _job_main_metric(settings: Settings, job: dict[str, Any]) -> dict[str, Any] | None:
+    if job.get("status") != "succeeded":
+        return None
+    try:
+        out_dir = ensure_within(Path(job["output_dir"]), settings.results_dir)
+        run_path = ensure_within(out_dir / "run.json", settings.results_dir)
+        if not run_path.is_file():
+            return None
+        run_data = _read_json_file(run_path)
+    except Exception:  # noqa: BLE001 - list view should stay resilient
+        return None
+    metric_name = run_data.get("selection_metric")
+    test_scores = run_data.get("test")
+    if not metric_name or not isinstance(test_scores, dict):
+        return None
+    return {
+        "name": str(metric_name),
+        "value": sanitize_json_value(test_scores.get(metric_name)),
+    }
+
+
+def _job_response(settings: Settings, job: dict[str, Any]) -> JobResponse:
+    return JobResponse(**job, main_metric=_job_main_metric(settings, job))
+
+
+def _compute_reliability(
+    run_data: dict[str, Any], explanations: dict[str, Any] | None
+) -> dict[str, Any]:
+    task = str(run_data.get("task") or "")
+    classes = run_data.get("classes")
+    class_count = len(classes) if isinstance(classes, list) and classes else 2
+    performance = None
+    if isinstance(explanations, dict):
+        performance = explanations.get("reliability_metrics")
+    if performance is None:
+        cv_scores = run_data.get("cv") if isinstance(run_data.get("cv"), dict) else {}
+        test_scores = run_data.get("test") if isinstance(run_data.get("test"), dict) else {}
+        performance = {"cv": cv_scores, "test": test_scores}
+    warning = _reliability_warning(task, performance, class_count)
+    run_with_explanation = dict(run_data)
+    if explanations is not None:
+        run_with_explanation["explanation"] = explanations
+    summary_warning = _summary_warning(run_with_explanation)
+    message = summary_warning or warning
+    return {"near_chance": bool(message), "message": message or None}
+
+
 def _build_preview(df: pd.DataFrame, dataset_id: str, filename: str) -> DatasetPreviewResponse:
     # Preview only: do NOT call inspect_dataset (it runs a target-based leakage screen).
     infos = infer_columns(df)
@@ -219,23 +269,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         def _on_done(future: Future[Any]) -> None:
             try:
                 future.result()
-            except BrokenProcessPool:
+            except (CancelledError, KeyboardInterrupt, SystemExit):
                 update_job(
                     cfg.db_path,
                     job_id,
-                    status="failed",
+                    status="interrupted",
                     finished_utc=utc_now(),
-                    error="Worker process crashed unexpectedly.",
+                    error="Server shut down before job completed.",
                     only_if_active=True,
                 )
-                _recreate_executor()
-            except Exception as error:  # noqa: BLE001 - guarantee job leaves active state
+            except BrokenProcessPool:
+                if state["shutting_down"]:
+                    update_job(
+                        cfg.db_path,
+                        job_id,
+                        status="interrupted",
+                        finished_utc=utc_now(),
+                        error="Server shut down before job completed.",
+                        only_if_active=True,
+                    )
+                else:
+                    update_job(
+                        cfg.db_path,
+                        job_id,
+                        status="failed",
+                        finished_utc=utc_now(),
+                        error="Worker process crashed unexpectedly.",
+                        only_if_active=True,
+                    )
+                    _recreate_executor()
+            except BaseException as error:  # noqa: BLE001 - prevent Thread-1 traceback on shutdown
+                is_shutdown = state["shutting_down"]
                 update_job(
                     cfg.db_path,
                     job_id,
-                    status="failed",
+                    status="interrupted" if is_shutdown else "failed",
                     finished_utc=utc_now(),
-                    error=short_error(error),
+                    error=(
+                        "Server shut down before job completed."
+                        if is_shutdown
+                        else short_error(error)
+                    ),
                     only_if_active=True,
                 )
             else:
@@ -269,7 +343,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 executor = state["executor"]
                 state["executor"] = None
             if executor is not None:
-                executor.shutdown(wait=True, cancel_futures=False)
+                executor.shutdown(wait=False, cancel_futures=True)
+            mark_unfinished_interrupted(cfg.db_path)
 
     app = FastAPI(
         title="TabAgent AutoPilot API",
@@ -344,6 +419,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not dataset_path.is_file():
             raise HTTPException(status_code=404, detail="Uploaded dataset file is missing.")
 
+        try:
+            prepare_table(
+                load_table(dataset_path),
+                target=payload.target,
+                task=payload.task,
+            )
+        except (ValueError, KeyError, TypeError) as error:
+            raise HTTPException(status_code=400, detail=short_error(error)) from error
+
         job_id = str(uuid.uuid4())
         output_dir = ensure_within(cfg.results_dir / job_id, cfg.results_dir)
         guard_api_output_dir(output_dir, cfg.project_root)
@@ -378,7 +462,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if cfg.in_process:
             execute_job(*args)
             refreshed = get_job(cfg.db_path, job_id)
-            return JobResponse(**(refreshed or job))
+            return _job_response(cfg, refreshed or job)
 
         try:
             executor = _get_executor()
@@ -403,7 +487,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/jobs", response_model=list[JobResponse])
     def get_all_jobs() -> list[JobResponse]:
-        return [JobResponse(**job) for job in list_jobs(cfg.db_path)]
+        return [_job_response(cfg, job) for job in list_jobs(cfg.db_path)]
 
     @app.get("/api/jobs/{job_id}", response_model=JobResponse)
     def get_single_job(job_id: str) -> JobResponse:
@@ -411,7 +495,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         job = get_job(cfg.db_path, safe_id)
         if job is None:
             raise HTTPException(status_code=404, detail="Job not found.")
-        return JobResponse(**job)
+        return _job_response(cfg, job)
 
     @app.get("/api/jobs/{job_id}/results", response_model=JobResultsResponse)
     def get_job_results(job_id: str) -> JobResultsResponse:
@@ -442,6 +526,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "task": run_data.get("task"),
             "selected": run_data.get("selected"),
             "metrics": metrics,
+            "reliability": _compute_reliability(run_data, explanations),
             "leaderboard": leaderboard,
             "tuning": run_data.get("tuning") or [],
             "ensemble": run_data.get("ensemble"),

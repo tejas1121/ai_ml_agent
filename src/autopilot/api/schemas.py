@@ -55,6 +55,16 @@ class JobCreateRequest(BaseModel):
     llm_report: bool = False
 
 
+class MainMetric(BaseModel):
+    name: str
+    value: float | None = None
+
+
+class ReliabilityStatus(BaseModel):
+    near_chance: bool
+    message: str | None = None
+
+
 class JobResponse(BaseModel):
     job_id: str
     dataset_id: str
@@ -62,6 +72,7 @@ class JobResponse(BaseModel):
     status: JobStatusLiteral
     stage: str | None = None
     options: dict[str, Any]
+    main_metric: MainMetric | None = None
     created_utc: str
     started_utc: str | None = None
     finished_utc: str | None = None
@@ -75,6 +86,7 @@ class JobResultsResponse(BaseModel):
     task: str | None = None
     selected: str | None = None
     metrics: dict[str, Any]
+    reliability: ReliabilityStatus
     leaderboard: list[dict[str, Any]]
     tuning: list[dict[str, Any]]
     ensemble: str | None = None
