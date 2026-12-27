@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -130,6 +131,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="ask the local LLM to rewrite the report summary and limitations",
     )
+    parser.add_argument(
+        "--mlflow",
+        action="store_true",
+        help="enable optional MLflow tracking (defaults to sqlite:///runtime/mlflow.db)",
+    )
     parser.add_argument("--out", type=Path, help="output folder")
     args = parser.parse_args(argv)
     if args.no_report and args.llm_report:
@@ -165,6 +171,19 @@ def main(argv: list[str] | None = None) -> int:
     if not args.no_report:
         report_path = build_report(out, llm_report=args.llm_report)
         print(f"Wrote {report_path}")
+    if args.mlflow:
+        from src.autopilot.mlflow_tracking import log_run
+
+        tracking_uri = (
+            os.getenv("AUTOPILOT_MLFLOW_TRACKING_URI")
+            or "sqlite:///runtime/mlflow.db"
+        )
+        log_run(
+            out,
+            result,
+            dataset_name=args.path.name,
+            tracking_uri=tracking_uri,
+        )
     return 0
 
 

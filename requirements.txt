@@ -6,7 +6,7 @@ xgboost-cpu
 lightgbm==4.7.0
 catboost==1.2.10
 autogluon.tabular
-mlflow
+mlflow==3.17.1
 langgraph==1.2.15
 pyyaml
 tqdm

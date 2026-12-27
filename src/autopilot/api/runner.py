@@ -81,6 +81,14 @@ def execute_job(
         on_stage("llm report" if use_llm_report else "report")
         build_report(out, llm_report=use_llm_report)
 
+        from src.autopilot.mlflow_tracking import log_run
+
+        log_run(
+            out,
+            result,
+            dataset_name=source_file_name,
+        )
+
         update_job(
             db,
             job_id,

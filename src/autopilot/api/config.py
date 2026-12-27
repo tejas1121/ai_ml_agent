@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     max_upload_mb: float = Field(default=50.0, gt=0)
     max_workers: int = Field(default=1, ge=1)
     ollama_url: str = "http://localhost:11434"
+    mlflow_tracking_uri: str | None = None
     cors_origins: Annotated[list[str], NoDecode] = Field(
         default_factory=lambda: ["http://localhost:5173"]
     )
