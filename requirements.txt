@@ -12,3 +12,8 @@ openpyxl
 optuna
 shap
 matplotlib
+fastapi==0.143.1
+uvicorn==0.54.0
+python-multipart==0.0.37
+pydantic-settings==2.16.4
+httpx==0.28.1

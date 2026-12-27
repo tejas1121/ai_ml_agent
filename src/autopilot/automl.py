@@ -232,6 +232,7 @@ def search_models(
     keep_columns: Iterable[str] = (),
     zoo: list[ZooModel] | None = None,
     progress: Callable[[str], None] = lambda message: None,
+    on_stage: Callable[[str], None] | None = None,
     warm_start: bool = False,
     warm_start_max_distance: float = autopilot_meta.DEFAULT_MAX_DISTANCE,
     warm_start_near_duplicate_distance: float = (
@@ -348,6 +349,8 @@ def search_models(
 
     defaults: dict[str, CVResult] = {}
     failures: dict[str, LeaderboardRow] = {}
+    if on_stage is not None:
+        on_stage("model search")
     for model in zoo_models:
         try:
             defaults[model.name] = cross_validate_model(model, data)
@@ -372,6 +375,8 @@ def search_models(
 
     tuning: list[TuningResult] = []
     if max_trials > 0:
+        if on_stage is not None:
+            on_stage("tuning")
         top = ranked(defaults.values())[:tune_top]
         progress(f"Tuning {', '.join(r.model.name for r in top)}")
         tuning = tune_models(
@@ -636,6 +641,7 @@ def run_automl(
     seed: int = 0,
     test_size: float = 0.2,
     progress: Callable[[str], None] = lambda message: None,
+    on_stage: Callable[[str], None] | None = None,
     explain: bool = False,
     explain_time_budget: float | None = autopilot_explain.DEFAULT_TIME_BUDGET,
     **search_options: Any,
@@ -647,14 +653,17 @@ def run_automl(
         raise ValueError(
             "explain_time_budget must be a finite non-negative number or None."
         )
+    notify_stage = on_stage or (lambda _stage: None)
     start = time.perf_counter()
+    notify_stage("inspect")
     table = prepare_table(df, target, task, test_size)
+    notify_stage("clean")
     train, test = holdout_split(table, test_size, seed)
     progress(f"Target {table.target!r} ({table.task}); {len(train)} training and "
              f"{len(test)} test rows")
 
     search = search_models(train, table.target, table.task, seed=seed, progress=progress,
-                           **search_options)
+                           on_stage=on_stage, **search_options)
     pipeline = final_pipeline(search.report, search.chosen).fit(search.X, search.y)
     test_score, test_secondary = score_on_test(pipeline, test, search)
 
@@ -682,6 +691,7 @@ def run_automl(
     )
     explanation_result = None
     if explain:
+        notify_stage("explain")
         try:
             explanation_result = autopilot_explain.explain_pipeline(
                 pipeline,
