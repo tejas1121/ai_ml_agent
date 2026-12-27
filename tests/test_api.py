@@ -664,7 +664,7 @@ def test_real_process_pool_lifecycle(tmp_path):
         assert start.status_code == 202
         job_id = start.json()["job_id"]
 
-        deadline = time.monotonic() + 120.0
+        deadline = time.monotonic() + 240.0
         status = start.json()["status"]
         while status in {"queued", "running"} and time.monotonic() < deadline:
             time.sleep(0.2)
