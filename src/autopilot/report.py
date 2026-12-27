@@ -260,6 +260,57 @@ def _summary(
     return _section("Summary", details, "summary")
 
 
+def web_warning(warning: str) -> str:
+    """Reword implementation-facing warnings for web and report readers."""
+    lowered = warning.casefold()
+    match = re.search(r"Column ([\"'])(.*?)\1 predicts the target almost perfectly", warning)
+    if "predicts the target almost perfectly" in lowered and match:
+        column = match.group(2)
+        score_match = re.search(r"\bscore ([0-9.]+)", warning)
+        score_text = (
+            f" (score {score_match.group(1)})"
+            if score_match
+            else ""
+        )
+        return (
+            f"Column '{column}' appears to predict the target almost perfectly"
+            f"{score_text}. It was excluded to reduce target leakage."
+        )
+    return warning
+
+
+def deduplicate_run_warnings(run: dict[str, Any]) -> list[str]:
+    """Deduplicate saved run warnings without dropping column-specific findings."""
+    profile = run.get("dataset_report", {})
+    quality = profile.get("quality_report") or {} if isinstance(profile, dict) else {}
+
+    warnings = [
+        *((run.get("warnings") or []) if isinstance(run.get("warnings"), list) else []),
+        *((quality.get("warnings") or []) if isinstance(quality, dict) and isinstance(quality.get("warnings"), list) else []),
+    ]
+    missing_by_column: dict[str, str] = {}
+    other: list[str] = []
+    for warning in warnings:
+        text = str(warning)
+        text = web_warning(text)
+        match = re.search(
+            r"""Column\s+(['"])(.*?)\1\s+is\s+[^.]*\bmissing\b""",
+            text,
+            re.IGNORECASE,
+        )
+        if match:
+            column = match.group(2)
+            previous = missing_by_column.get(column)
+            if previous is None or len(text) > len(previous):
+                missing_by_column[column] = text
+            continue
+        if text not in other:
+            other.append(text)
+
+    deduplicated = [*missing_by_column.values(), *other]
+    return deduplicated
+
+
 def _quality_handling(warning: str, target: str) -> str:
     lowered = warning.casefold()
     if "missing" in lowered:
@@ -328,17 +379,7 @@ def _data_section(run: dict[str, Any]) -> str:
 
     missing_columns = quality.get("missing_percent_by_column", {})
 
-    def warning_is_covered_by_missing_table(warning: str) -> bool:
-        match = re.search(r"""Column\s+(['"])(.*?)\1\s+is\b""", warning, re.IGNORECASE)
-        return bool(
-            "missing" in warning.casefold()
-            and match
-            and match.group(2) in missing_columns
-            and float(missing_columns[match.group(2)]) > 0
-        )
-
-    warnings = list(dict.fromkeys([*(run.get("warnings") or []), *(quality.get("warnings") or [])]))
-    warnings = [warning for warning in warnings if not warning_is_covered_by_missing_table(warning)]
+    warnings = deduplicate_run_warnings(run)
     warning_items = [
         f"<strong>{_escape(warning)}</strong><br>"
         f"<span class=\"muted\">Handling: "
@@ -933,6 +974,27 @@ def build_report(
             explanations=explanation_section,
             limitations=limitations_section,
             reproducibility=_reproducibility(run, pipeline),
+        ),
+        encoding="utf-8",
+    )
+    llm_used = bool(llm_report and llm_status.startswith("LLM rewrite applied"))
+    fallback_reason = None
+    if llm_report and not llm_used:
+        fallback_reason = (
+            llm_status
+            if llm_status.startswith("The AI-written summary")
+            else "The AI-written summary was unavailable; the template wording is shown instead."
+        )
+    status_path = run_dir / "report_status.json"
+    status_path.write_text(
+        json.dumps(
+            {
+                "requested": bool(llm_report),
+                "used": llm_used,
+                "fallback_reason": fallback_reason,
+            },
+            indent=2,
+            ensure_ascii=False,
         ),
         encoding="utf-8",
     )

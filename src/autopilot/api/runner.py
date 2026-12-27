@@ -77,8 +77,9 @@ def execute_job(
         result.details["source_file_name"] = source_file_name
         result.save(out)
 
-        on_stage("report")
-        build_report(out, llm_report=bool(options.get("llm_report", False)))
+        use_llm_report = bool(options.get("llm_report", False))
+        on_stage("llm report" if use_llm_report else "report")
+        build_report(out, llm_report=use_llm_report)
 
         update_job(
             db,

@@ -175,6 +175,10 @@ def test_llm_invented_number_falls_back_to_template_text(tmp_path):
         "that could not be verified against the results."
     ) in report
     assert "ranks a positive case above a negative case" in report
+    status = json.loads((run_dir / "report_status.json").read_text(encoding="utf-8"))
+    assert status["requested"] is True
+    assert status["used"] is False
+    assert "could not be verified" in status["fallback_reason"]
 
 
 def test_leaderboard_uses_friendly_headers_and_rounded_values(tmp_path):
@@ -250,6 +254,61 @@ def test_missing_quality_findings_are_deduplicated_and_handled_by_type(tmp_path)
     assert missing_section.count("<td>age</td>") == 1
     assert "Missing feature values are imputed" in missing_section
     assert "Rows with missing target values were removed" in missing_section
+
+
+def test_template_report_writes_not_requested_status(tmp_path):
+    run_dir = _saved_run(tmp_path, "binary")
+
+    build_report(run_dir)
+
+    status = json.loads((run_dir / "report_status.json").read_text(encoding="utf-8"))
+    assert status == {
+        "requested": False,
+        "used": False,
+        "fallback_reason": None,
+    }
+
+
+def test_web_warning_rewording_and_deduplication():
+    leakage = (
+        "Column 'churned_flag' predicts the target almost perfectly on its own "
+        "(score 1.000). It was dropped as likely leakage; "
+        "pass keep_columns=['churned_flag'] if it is a genuine feature."
+    )
+    run = {
+        "warnings": [leakage, leakage],
+        "dataset_report": {
+            "quality_report": {"missing_percent_by_column": {}, "warnings": []}
+        },
+    }
+
+    warnings = report_module.deduplicate_run_warnings(run)
+
+    assert len(warnings) == 1
+    assert "excluded to reduce target leakage" in warnings[0]
+    assert "keep_columns" not in warnings[0]
+
+
+def test_missing_warning_keeps_one_informative_age_warning():
+    informative = (
+        "Column 'age' is 40% missing; missing-value indicators will be added."
+    )
+    shorter = "Column 'age' is 40% missing."
+    run = {
+        "warnings": [informative, shorter],
+        "dataset_report": {
+            "quality_report": {
+                "missing_percent_by_column": {"age": 40.0},
+                "warnings": [shorter],
+            }
+        },
+    }
+
+    warnings = report_module.deduplicate_run_warnings(run)
+    age_warnings = [warning for warning in warnings if "age" in warning and "missing" in warning]
+
+    assert len(age_warnings) == 1
+    assert age_warnings[0] == informative
 
 
 def test_empty_tuning_parameters_are_reported_as_default_settings(tmp_path):
