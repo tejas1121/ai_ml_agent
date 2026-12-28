@@ -344,6 +344,26 @@ def _paired_ablation(
 def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
     output_dir.mkdir(parents=True, exist_ok=True)
     new = _completed(results_path)
+    ablation_path = output_dir / "results_ablation.csv"
+    ablation = _completed(ablation_path)
+    if not ablation.empty:
+        ablation = ablation.copy()
+        ablation["test_auc"] = pd.to_numeric(
+            ablation["test_auc"], errors="coerce"
+        )
+        if "seconds" in ablation.columns:
+            ablation["seconds"] = pd.to_numeric(
+                ablation["seconds"], errors="coerce"
+            )
+        benchmark_rows = pd.concat(
+            [new, ablation],
+            ignore_index=True,
+        )
+        benchmark_rows = benchmark_rows.drop_duplicates(
+            subset=["dataset", "seed", "method"],
+            keep="last",
+        )
+        new = benchmark_rows
     stage_i = _load_stage_i()
     if not new.empty:
         new = new.rename(columns={"test_auc": "test_auc"}).copy()
@@ -509,7 +529,13 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
     ablation_auc_frames: list[pd.DataFrame] = []
     ablation_time_frames: list[pd.DataFrame] = []
     ablation_per_dataset_frames: list[pd.DataFrame] = []
-    for variant in ("autopilot_warm", "autopilot_planner"):
+    for variant in (
+        "autopilot_warm",
+        "autopilot_warm_shuffled",
+        "autopilot_warm_k2",
+        "autopilot_warm_k4",
+        "autopilot_planner",
+    ):
         auc_frame, time_frame, per_dataset_frame = _paired_ablation(
             benchmark,
             variant,

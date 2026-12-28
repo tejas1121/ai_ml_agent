@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import random
 import subprocess
 import sys
 import time
@@ -29,7 +30,14 @@ from src.autopilot.automl import (  # noqa: E402
 from src.autopilot import meta as autopilot_meta  # noqa: E402
 from src.data import get_cv_splits, load_dataset  # noqa: E402
 
-METHODS = ("autopilot", "autopilot_warm", "autopilot_planner")
+METHODS = (
+    "autopilot",
+    "autopilot_warm",
+    "autopilot_warm_shuffled",
+    "autopilot_warm_k2",
+    "autopilot_warm_k4",
+    "autopilot_planner",
+)
 RESULT_COLUMNS = (
     "dataset",
     "seed",
@@ -194,6 +202,7 @@ def _write_manifest(
 def _prepare_leave_one_out_memory(
     dataset: str,
     seeds: list[int],
+    method: str = "autopilot_warm",
 ) -> tuple[Path, list[str], dict[str, int]]:
     memory_dir = OUTPUT_DIR / "memory" / dataset
     memory_dir.mkdir(parents=True, exist_ok=True)
@@ -211,12 +220,33 @@ def _prepare_leave_one_out_memory(
                 if row.get("status") == "completed" and row.get("method") == "autopilot":
                     rerun_pairs.add((row["dataset"], int(row["seed"])))
 
-    memory_datasets: list[str] = []
-    entry_count = 0
-    tuned_config_count = 0
+    eligible_datasets: list[str] = []
     for other_dataset in config["datasets"]:
         if other_dataset == dataset:
             continue
+        run_dir = OUTPUT_DIR / "runs" / other_dataset
+        if any(
+            (other_dataset, int(run_file.parent.parent.name)) in rerun_pairs
+            for run_file in run_dir.glob("*/autopilot/run.json")
+            if run_file.parent.parent.name.isdigit()
+        ):
+            eligible_datasets.append(other_dataset)
+
+    k_limit = 2 if method == "autopilot_warm_k2" else (
+        4 if method == "autopilot_warm_k4" else None
+    )
+    if k_limit is not None:
+        selection_seed = sum(
+            seeds
+        ) + sum(ord(character) for character in dataset)
+        selected = sorted(eligible_datasets)
+        random.Random(selection_seed).shuffle(selected)
+        eligible_datasets = selected[:k_limit]
+
+    memory_datasets: list[str] = []
+    entry_count = 0
+    tuned_config_count = 0
+    for other_dataset in eligible_datasets:
         run_dir = OUTPUT_DIR / "runs" / other_dataset
         if not run_dir.is_dir():
             continue
@@ -264,9 +294,10 @@ def _prepare_leave_one_out_memory(
         f"entries={entry_count} tuned configs={tuned_config_count}",
         flush=True,
     )
-    if len(memory_datasets) < 3:
+    required_datasets = k_limit if k_limit is not None else 3
+    if len(memory_datasets) < required_datasets:
         raise RuntimeError(
-            "Warm-start memory is missing for fewer than 3 other datasets "
+            f"Warm-start memory is missing for fewer than {required_datasets} other datasets "
             f"(held out {dataset!r}; found {memory_datasets}). "
             "Re-run completed autopilot rows into a results/rerun file with "
             "--rerun-completed so benchmarks/v2/runs/.../run.json is available."
@@ -341,13 +372,32 @@ def _run_worker(
         test[target] = y_test.to_numpy()
 
         warm_db: Path | None = None
-        warm_start = method == "autopilot_warm"
+        warm_start = method in {
+            "autopilot_warm",
+            "autopilot_warm_shuffled",
+            "autopilot_warm_k2",
+            "autopilot_warm_k4",
+        }
         warm_memory_datasets: list[str] = []
         if warm_start:
             warm_db, warm_memory_datasets, _ = _prepare_leave_one_out_memory(
                 dataset,
                 seeds,
+                method,
             )
+
+        if method == "autopilot_warm_k2":
+            warm_neighbor_k = 2
+        elif method == "autopilot_warm_k4":
+            warm_neighbor_k = 4
+        else:
+            warm_neighbor_k = 3
+        warm_neighbor_selection = (
+            "random" if method == "autopilot_warm_shuffled" else "similarity"
+        )
+        warm_neighbor_seed = (
+            sum(seeds) + sum(ord(character) for character in dataset)
+        )
 
         search = search_models(
             train,
@@ -360,6 +410,9 @@ def _run_worker(
             ensemble=True,
             warm_start=warm_start,
             warm_start_db_path=warm_db,
+            warm_start_neighbor_k=warm_neighbor_k,
+            warm_start_neighbor_selection=warm_neighbor_selection,
+            warm_start_neighbor_seed=warm_neighbor_seed,
             planner=method == "autopilot_planner",
             planner_iterations=6,
             planner_time_budget=time_budget,

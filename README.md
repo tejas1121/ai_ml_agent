@@ -449,6 +449,29 @@ The runner writes a resumable `benchmarks/v2/results.csv` and
 Wilcoxon comparisons, charts, and `benchmarks/v2/summary.md`. It reads
 `results/` read-only and works with partial benchmark results.
 
+## Phase 8 warm-start and planner research
+
+Phase 8 adds warm-start ablation methods while preserving the Phase I split and
+test protocol:
+
+- `autopilot_warm_shuffled`: the same LOODO memory pool with randomly seeded
+  neighbour selection instead of similarity ranking.
+- `autopilot_warm_k2` and `autopilot_warm_k4`: seeded selection of only 2 or 4
+  other-dataset memory sources.
+
+All Phase 8 methods use saved rerun run details for real tuned configurations,
+save per-trial Optuna history, and write to
+`benchmarks/v2/results_ablation.csv`. Warm memory summaries are printed per run;
+held-out datasets are excluded.
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_benchmark_v2.py `
+  --methods autopilot autopilot_warm autopilot_warm_shuffled autopilot_warm_k2 autopilot_warm_k4 `
+  --results-file benchmarks/v2/results_ablation.csv `
+  --max-trials 20 --time-budget 900 --per-run-timeout 1800
+.\.venv\Scripts\python.exe scripts\analyze_benchmark_v2.py
+```
+
 ## Frozen results and reproducibility
 
 ### Frozen record (2026-10-20)

@@ -374,6 +374,142 @@ def test_anytime_curves_use_saved_trial_history(tmp_path: Path):
     assert abs(checkpoint_1["mean_difference"] - 0.03) < 1e-12
 
 
+def test_k_limit_and_shuffle_are_seeded_and_leave_one_out(
+    tmp_path: Path,
+    monkeypatch,
+):
+    benchmark_dir = tmp_path / "benchmarks" / "v2"
+    benchmark_dir.mkdir(parents=True)
+    monkeypatch.setattr(run_benchmark_v2, "OUTPUT_DIR", benchmark_dir)
+    monkeypatch.setattr(
+        run_benchmark_v2,
+        "_load_config",
+        lambda: {
+            "datasets": [
+                "heldout",
+                "d1",
+                "d2",
+                "d3",
+                "d4",
+            ]
+        },
+    )
+
+    rerun_rows = [
+        {"dataset": dataset, "seed": 0, "method": "autopilot",
+         "status": "completed"}
+        for dataset in ("d1", "d2", "d3", "d4")
+    ]
+    pd.DataFrame(rerun_rows).to_csv(
+        benchmark_dir / "results_rerun.csv",
+        index=False,
+    )
+
+    saved: list[dict[str, object]] = []
+
+    def fake_save(metadata, memory_models, db_path=None):
+        saved.append({"hash": metadata["dataset_hash"], "db": str(db_path)})
+        return len(saved)
+
+    monkeypatch.setattr(
+        run_benchmark_v2.autopilot_meta,
+        "save_autopilot_run",
+        fake_save,
+    )
+
+    for dataset in ("d1", "d2", "d3", "d4"):
+        run_file = (
+            benchmark_dir
+            / "runs"
+            / dataset
+            / "0"
+            / "autopilot"
+            / "run.json"
+        )
+        run_file.parent.mkdir(parents=True)
+        run_file.write_text(
+            json.dumps({
+                "meta_features": {
+                    "dataset_hash": dataset,
+                    "features": [1.0] * 8,
+                    "task_type": "binary",
+                    "n_classes": 2,
+                },
+                "memory_models": [{
+                    "model_family": "logistic_regression",
+                    "cv_score": 0.8,
+                    "best_parameters": {"C": 1.0},
+                }],
+            }),
+            encoding="utf-8",
+        )
+
+    _, k2_datasets, _ = run_benchmark_v2._prepare_leave_one_out_memory(
+        "heldout",
+        [0],
+        "autopilot_warm_k2",
+    )
+    _, k4_datasets, _ = run_benchmark_v2._prepare_leave_one_out_memory(
+        "heldout",
+        [0],
+        "autopilot_warm_k4",
+    )
+
+    assert len(k2_datasets) == 2
+    assert len(k4_datasets) == 4
+    assert "heldout" not in k2_datasets
+    assert "heldout" not in k4_datasets
+
+    from src.autopilot import meta
+
+    shuffled_db = tmp_path / "shuffled.db"
+    current = {
+        "dataset_hash": "heldout",
+        "features": [1.0] * 8,
+        "task_type": "binary",
+        "n_classes": 2,
+    }
+    for index, dataset in enumerate(("d1", "d2", "d3", "d4"), start=1):
+        metadata = dict(current, dataset_hash=dataset)
+        metadata["features"] = [float(index)] + [1.0] * 7
+        meta.save_autopilot_run(
+            metadata,
+            [{
+                "model_family": "logistic_regression",
+                "cv_score": 0.8,
+                "best_parameters": {"C": 1.0},
+            }],
+            shuffled_db,
+        )
+
+    first = meta.retrieve_warm_start_context(
+        current,
+        "binary",
+        k=3,
+        db_path=shuffled_db,
+        neighbor_selection="random",
+        neighbor_seed=123,
+    )
+    second = meta.retrieve_warm_start_context(
+        current,
+        "binary",
+        k=3,
+        db_path=shuffled_db,
+        neighbor_selection="random",
+        neighbor_seed=123,
+    )
+    assert [
+        item["dataset_hash"]
+        for item in first["retrieved_datasets"]
+    ] == [
+        item["dataset_hash"]
+        for item in second["retrieved_datasets"]
+    ]
+    assert "heldout" not in {
+        item["dataset_hash"] for item in first["retrieved_datasets"]
+    }
+
+
 def test_leave_one_out_memory_excludes_heldout_and_failed_warm_is_retried(
     tmp_path: Path,
     monkeypatch,
@@ -591,6 +727,17 @@ def test_latest_completed_rows_drive_direct_ablations(
     )
 
     output = tmp_path / "analysis"
+    output.mkdir()
+    ablation_row = dict(rows[-2])
+    ablation_row.update({
+        "test_auc": 0.90,
+        "seconds": 70,
+        "selected_model": "warm-ablation-latest",
+    })
+    pd.DataFrame([ablation_row]).to_csv(
+        output / "results_ablation.csv",
+        index=False,
+    )
     analyze(results, output)
 
     auc = pd.read_csv(output / "direct_auc_ablations.csv")
@@ -598,12 +745,12 @@ def test_latest_completed_rows_drive_direct_ablations(
     assert warm_auc["paired_runs"] == 2
     assert warm_auc["auc_wins"] == 1
     assert warm_auc["auc_losses"] == 1
-    assert abs(warm_auc["mean_auc_difference"] - (-0.025)) < 1e-12
+    assert abs(warm_auc["mean_auc_difference"]) < 1e-12
 
     timing = pd.read_csv(output / "direct_time_ablations.csv")
     warm_time = timing.loc[timing["variant"].eq("autopilot_warm")].iloc[0]
     assert warm_time["paired_runs"] == 2
-    assert warm_time["variant_median_seconds"] == 140.0
+    assert warm_time["variant_median_seconds"] == 135.0
     assert warm_time["baseline_median_seconds"] == 100.0
     assert warm_time["faster_count"] == 1
     assert warm_time["slower_count"] == 1
@@ -618,4 +765,4 @@ def test_latest_completed_rows_drive_direct_ablations(
         warm_rows["seed"].eq(0),
         "test_auc",
     ].iloc[0]
-    assert latest == 0.85
+    assert latest == 0.90
