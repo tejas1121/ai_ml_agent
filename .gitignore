@@ -47,3 +47,6 @@ demo/
 runtime/
 frontend/node_modules/
 frontend/dist/
+
+# Phase 7 smoke artifacts
+benchmarks/v2/smoke/

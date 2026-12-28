@@ -1,0 +1,463 @@
+"""Resumable Phase 7 benchmark runner for AutoPilot on Stage I splits."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import shutil
+import sqlite3
+import subprocess
+import sys
+import time
+import traceback
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import requests
+import yaml
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.autopilot.automl import (  # noqa: E402
+    final_pipeline,
+    search_models,
+    score_on_test,
+)
+from src.autopilot import meta as autopilot_meta  # noqa: E402
+from src.data import get_cv_splits, load_dataset  # noqa: E402
+
+METHODS = ("autopilot", "autopilot_warm", "autopilot_planner")
+RESULT_COLUMNS = (
+    "dataset",
+    "seed",
+    "method",
+    "test_auc",
+    "cv_auc",
+    "metric",
+    "selected_model",
+    "seconds",
+    "planner_duplicate_rate",
+    "status",
+    "error",
+)
+OUTPUT_DIR = PROJECT_ROOT / "benchmarks" / "v2"
+RESULTS_FILE = OUTPUT_DIR / "results.csv"
+SOURCE_MEMORY = PROJECT_ROOT / "data" / "memory.db"
+
+
+def _load_config() -> dict[str, Any]:
+    with (PROJECT_ROOT / "configs" / "config.yaml").open(
+        encoding="utf-8"
+    ) as config_file:
+        return yaml.safe_load(config_file)
+
+
+def _read_finished(csv_path: Path) -> set[tuple[str, int, str]]:
+    if not csv_path.exists() or csv_path.stat().st_size == 0:
+        return set()
+    with csv_path.open("r", newline="", encoding="utf-8") as result_file:
+        reader = csv.DictReader(result_file)
+        if reader.fieldnames != list(RESULT_COLUMNS):
+            raise ValueError(
+                f"Unexpected columns in {csv_path}: {reader.fieldnames!r}"
+            )
+        return {
+            (row["dataset"], int(row["seed"]), row["method"])
+            for row in reader
+            if row.get("status") == "completed"
+        }
+
+
+def _append_result(csv_path: Path, result: dict[str, Any]) -> None:
+    csv_path.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+    with csv_path.open("a", newline="", encoding="utf-8") as result_file:
+        writer = csv.DictWriter(result_file, fieldnames=RESULT_COLUMNS)
+        if write_header:
+            writer.writeheader()
+        writer.writerow(result)
+
+
+def _package_versions() -> dict[str, str]:
+    names = (
+        "numpy",
+        "pandas",
+        "scikit-learn",
+        "optuna",
+        "openml",
+        "pyyaml",
+        "scipy",
+    )
+    packages: dict[str, str] = {}
+    for name in names:
+        try:
+            packages[name] = version(name)
+        except PackageNotFoundError:
+            packages[name] = "not-installed"
+    return packages
+
+
+def _git_commit() -> str:
+    try:
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=PROJECT_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown"
+
+
+def _write_manifest(
+    config: dict[str, Any],
+    datasets: list[str],
+    seeds: list[int],
+    methods: list[str],
+    max_trials: int,
+    time_budget: float | None,
+    per_run_timeout: float,
+) -> None:
+    llm = config["llm"]
+    manifest = {
+        "git_commit": _git_commit(),
+        "package_versions": _package_versions(),
+        "config": {
+            "datasets": datasets,
+            "seeds": seeds,
+            "methods": methods,
+            "test_size": config["test_size"],
+            "cv_folds": config["cv_folds"],
+            "max_trials": max_trials,
+            "time_budget": time_budget,
+            "per_run_timeout": per_run_timeout,
+            "llm_model": llm["model"],
+        },
+    }
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    (OUTPUT_DIR / "manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _prepare_leave_one_out_memory(
+    dataset: str,
+    seeds: list[int],
+) -> Path:
+    if not SOURCE_MEMORY.is_file():
+        raise FileNotFoundError(
+            f"Stage I memory database not found: {SOURCE_MEMORY}"
+        )
+    memory_dir = OUTPUT_DIR / "memory" / dataset
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    memory_path = memory_dir / "memory.db"
+    shutil.copy2(SOURCE_MEMORY, memory_path)
+
+    heldout_hashes: set[str] = set()
+    for seed in seeds:
+        X_train, _, y_train, _ = load_dataset(dataset, seed)
+        metadata = autopilot_meta.compute_meta_features(
+            X_train, y_train, "binary"
+        )
+        heldout_hashes.add(str(metadata["dataset_hash"]))
+
+    with sqlite3.connect(memory_path) as connection:
+        if heldout_hashes:
+            placeholders = ",".join("?" for _ in heldout_hashes)
+            run_ids = [
+                row[0]
+                for row in connection.execute(
+                    f"SELECT run_id FROM autopilot_runs "
+                    f"WHERE dataset_hash IN ({placeholders})",
+                    tuple(heldout_hashes),
+                )
+            ]
+            if run_ids:
+                placeholders = ",".join("?" for _ in run_ids)
+                connection.execute(
+                    f"DELETE FROM autopilot_model_results "
+                    f"WHERE run_id IN ({placeholders})",
+                    tuple(run_ids),
+                )
+                connection.execute(
+                    f"DELETE FROM autopilot_runs "
+                    f"WHERE run_id IN ({placeholders})",
+                    tuple(run_ids),
+                )
+    return memory_path
+
+
+def _check_ollama(config: dict[str, Any]) -> None:
+    base_url = str(config["llm"].get("base_url", "http://localhost:11434")).rstrip("/")
+    try:
+        response = requests.get(f"{base_url}/api/tags", timeout=5)
+        response.raise_for_status()
+    except requests.RequestException as error:
+        raise RuntimeError(
+            f"Ollama is not reachable at {base_url}: {type(error).__name__}: {error}"
+        ) from error
+
+
+def _run_worker(
+    dataset: str,
+    seed: int,
+    method: str,
+    max_trials: int,
+    time_budget: float | None,
+    seeds: list[int],
+) -> dict[str, Any]:
+    config = _load_config()
+    result: dict[str, Any] = {
+        "dataset": dataset,
+        "seed": seed,
+        "method": method,
+        "test_auc": "",
+        "cv_auc": "",
+        "metric": "roc_auc",
+        "selected_model": "",
+        "seconds": "",
+        "planner_duplicate_rate": "",
+        "status": "failed",
+        "error": "",
+    }
+    started = time.perf_counter()
+    try:
+        if method == "autopilot_planner":
+            _check_ollama(config)
+
+        X_train, X_test, y_train, y_test = load_dataset(dataset, seed)
+        get_cv_splits(X_train, y_train, seed)
+
+        train_ids = set(X_train.index)
+        test_ids = set(X_test.index)
+        overlap = train_ids & test_ids
+        if overlap:
+            raise RuntimeError(
+                f"Stage I train/test leakage: {len(overlap)} row ids overlap"
+            )
+
+        target = "__phase7_target__"
+        train = X_train.copy()
+        train[target] = y_train.to_numpy()
+        test = X_test.copy()
+        test[target] = y_test.to_numpy()
+
+        warm_db: Path | None = None
+        warm_start = method == "autopilot_warm"
+        if warm_start:
+            warm_db = _prepare_leave_one_out_memory(dataset, seeds)
+
+        search = search_models(
+            train,
+            target,
+            "binary",
+            seed=seed,
+            folds=int(config["cv_folds"]),
+            max_trials=max_trials,
+            time_budget=time_budget,
+            ensemble=True,
+            warm_start=warm_start,
+            warm_start_db_path=warm_db,
+            planner=method == "autopilot_planner",
+            planner_iterations=6,
+            planner_time_budget=time_budget,
+        )
+        pipeline = final_pipeline(search.report, search.chosen).fit(
+            search.X, search.y
+        )
+        test_auc, _ = score_on_test(pipeline, test, search)
+
+        cv_auc = float(search.chosen_cv.mean)
+        if len(search.chosen) == 1:
+            selected_model = search.chosen[0].name
+        else:
+            selected_model = "ensemble(" + " + ".join(
+                model.name for model in search.chosen
+            ) + ")"
+
+        planner_duplicate_rate = ""
+        if method == "autopilot_planner":
+            reliability = search.planner_details.get("reliability", {})
+            planner_duplicate_rate = reliability.get("duplicate_rate", "")
+
+        result.update(
+            test_auc=float(test_auc),
+            cv_auc=cv_auc,
+            selected_model=selected_model,
+            seconds=time.perf_counter() - started,
+            planner_duplicate_rate=planner_duplicate_rate,
+            status="completed",
+        )
+    except Exception as error:
+        result["seconds"] = time.perf_counter() - started
+        result["error"] = f"{type(error).__name__}: {error}"
+    return result
+
+
+def _run_subprocess(
+    dataset: str,
+    seed: int,
+    method: str,
+    max_trials: int,
+    time_budget: float | None,
+    seeds: list[int],
+    per_run_timeout: float,
+) -> dict[str, Any]:
+    command = [
+        sys.executable,
+        str(PROJECT_ROOT / "scripts" / "run_benchmark_v2.py"),
+        "--worker",
+        "--worker-dataset",
+        dataset,
+        "--worker-seed",
+        str(seed),
+        "--worker-method",
+        method,
+        "--max-trials",
+        str(max_trials),
+    ]
+    if time_budget is not None:
+        command.extend(["--time-budget", str(time_budget)])
+    command.extend(["--worker-seeds", *(str(value) for value in seeds)])
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=per_run_timeout,
+            check=False,
+        )
+        if completed.stdout:
+            return json.loads(completed.stdout.strip().splitlines()[-1])
+        error = completed.stderr.strip() or (
+            f"Worker exited with status {completed.returncode}"
+        )
+    except subprocess.TimeoutExpired:
+        error = f"TimeoutExpired: run exceeded {per_run_timeout:.1f} seconds"
+    except (json.JSONDecodeError, OSError) as error:
+        error = f"{type(error).__name__}: {error}"
+    return {
+        "dataset": dataset,
+        "seed": seed,
+        "method": method,
+        "test_auc": "",
+        "cv_auc": "",
+        "metric": "roc_auc",
+        "selected_model": "",
+        "seconds": per_run_timeout,
+        "planner_duplicate_rate": "",
+        "status": "error",
+        "error": str(error),
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--worker-dataset")
+    parser.add_argument("--worker-seed", type=int)
+    parser.add_argument("--worker-method")
+    parser.add_argument("--worker-seeds", nargs="*", type=int)
+    parser.add_argument("--datasets", nargs="+")
+    parser.add_argument("--seeds", nargs="+", type=int)
+    parser.add_argument("--methods", nargs="+", choices=METHODS)
+    parser.add_argument("--max-trials", type=int, default=30)
+    parser.add_argument("--time-budget", type=float, default=300.0)
+    parser.add_argument("--per-run-timeout", type=float, default=900.0)
+    parser.add_argument(
+        "--results-file",
+        help="CSV output path (default benchmarks/v2/results.csv)",
+    )
+    arguments = parser.parse_args(argv)
+
+    if arguments.worker:
+        if not all(
+            (
+                arguments.worker_dataset,
+                arguments.worker_seed is not None,
+                arguments.worker_method,
+            )
+        ):
+            parser.error("Worker mode requires dataset, seed and method")
+        budget = arguments.time_budget if arguments.time_budget > 0 else None
+        result = _run_worker(
+            arguments.worker_dataset,
+            arguments.worker_seed,
+            arguments.worker_method,
+            arguments.max_trials,
+            budget,
+            arguments.worker_seeds or [arguments.worker_seed],
+        )
+        print(json.dumps(result))
+        return 0
+
+    config = _load_config()
+    datasets = arguments.datasets or config["datasets"]
+    seeds = arguments.seeds or config["seeds"]
+    methods = arguments.methods or list(METHODS)
+    budget = arguments.time_budget if arguments.time_budget > 0 else None
+    csv_path = (
+        Path(arguments.results_file)
+        if arguments.results_file
+        else RESULTS_FILE
+    )
+    if not csv_path.is_absolute():
+        csv_path = PROJECT_ROOT / csv_path
+
+    _write_manifest(
+        config,
+        datasets,
+        seeds,
+        methods,
+        arguments.max_trials,
+        budget,
+        arguments.per_run_timeout,
+    )
+    finished = _read_finished(csv_path)
+    pending = [
+        (dataset, seed, method)
+        for dataset in datasets
+        for seed in seeds
+        for method in methods
+        if (dataset, seed, method) not in finished
+    ]
+
+    for dataset, seed, method in pending:
+        print(
+            f"[progress] running dataset={dataset} seed={seed} method={method}",
+            flush=True,
+        )
+        result = _run_subprocess(
+            dataset,
+            seed,
+            method,
+            arguments.max_trials,
+            budget,
+            seeds,
+            arguments.per_run_timeout,
+        )
+        _append_result(csv_path, result)
+        print(
+            f"[progress] {result['status']} "
+            f"dataset={dataset} seed={seed} method={method}",
+            flush=True,
+        )
+
+    print(
+        f"[progress] completed={len(_read_finished(csv_path))}, "
+        f"rows={len(pending) + len(finished)}",
+        flush=True,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

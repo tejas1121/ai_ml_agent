@@ -234,6 +234,7 @@ def search_models(
     progress: Callable[[str], None] = lambda message: None,
     on_stage: Callable[[str], None] | None = None,
     warm_start: bool = False,
+    warm_start_db_path: str | Path | None = None,
     warm_start_max_distance: float = autopilot_meta.DEFAULT_MAX_DISTANCE,
     warm_start_near_duplicate_distance: float = (
         autopilot_meta.DEFAULT_NEAR_DUPLICATE_DISTANCE
@@ -279,6 +280,7 @@ def search_models(
             task,
             max_distance=warm_start_max_distance,
             near_duplicate_distance=warm_start_near_duplicate_distance,
+            db_path=warm_start_db_path,
         )
         if warm_start else {
             "candidate_count": 0,
@@ -301,6 +303,7 @@ def search_models(
             max_distance=warm_start_max_distance,
             near_duplicate_distance=warm_start_near_duplicate_distance,
             retrieval_context=warm_start_context,
+            db_path=warm_start_db_path,
         )
         if warm_start else []
     )
