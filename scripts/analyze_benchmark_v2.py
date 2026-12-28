@@ -112,22 +112,63 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
 
     combined.to_csv(output_dir / "joined_results.csv", index=False)
 
-    mean_auc = (
-        combined.groupby("method", as_index=False)["test_auc"]
-        .agg(["mean", "count"])
-        .reset_index()
-        if False
-        else combined.groupby("method", as_index=False)
+    all_available_auc = (
+        combined.groupby("method", as_index=False)
         .agg(mean_test_auc=("test_auc", "mean"), runs=("test_auc", "count"))
     )
-    mean_auc = mean_auc.sort_values("mean_test_auc", ascending=False)
-    mean_auc.to_csv(output_dir / "mean_auc.csv", index=False)
+    all_available_auc = all_available_auc.sort_values(
+        "mean_test_auc", ascending=False
+    )
+    all_available_auc.to_csv(output_dir / "all_available_mean_auc.csv", index=False)
 
-    per_dataset = (
+    methods = sorted(combined["method"].dropna().unique().tolist())
+    common_pairs = pd.DataFrame(columns=["dataset", "seed"])
+    if methods:
+        common_pairs = combined.loc[
+            combined["method"].eq(methods[0]),
+            ["dataset", "seed"],
+        ].drop_duplicates()
+        for method in methods[1:]:
+            method_pairs = combined.loc[
+                combined["method"].eq(method),
+                ["dataset", "seed"],
+            ].drop_duplicates()
+            common_pairs = common_pairs.merge(
+                method_pairs,
+                on=["dataset", "seed"],
+                how="inner",
+            )
+
+    paired = combined.merge(
+        common_pairs,
+        on=["dataset", "seed"],
+        how="inner",
+    )
+    mean_auc = (
+        paired.groupby("method", as_index=False)
+        .agg(mean_test_auc=("test_auc", "mean"), paired_runs=("test_auc", "count"))
+        .sort_values("mean_test_auc", ascending=False)
+    )
+    mean_auc["common_pairs"] = int(len(common_pairs))
+    mean_auc.to_csv(output_dir / "mean_auc.csv", index=False)
+    mean_auc.to_csv(output_dir / "paired_mean_auc.csv", index=False)
+
+    all_available_per_dataset = (
         combined.groupby(["dataset", "method"], as_index=False)["test_auc"]
         .mean()
     )
+    all_available_per_dataset.to_csv(
+        output_dir / "all_available_per_dataset_auc.csv",
+        index=False,
+    )
+
+    per_dataset = (
+        paired.groupby(["dataset", "method"], as_index=False)["test_auc"]
+        .mean()
+    )
+    per_dataset["common_pairs"] = int(len(common_pairs))
     per_dataset.to_csv(output_dir / "per_dataset_auc.csv", index=False)
+    per_dataset.to_csv(output_dir / "paired_per_dataset_auc.csv", index=False)
 
     pivot = per_dataset.pivot(
         index="dataset", columns="method", values="test_auc"
@@ -139,7 +180,9 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
         .reset_index()
         .sort_values("mean_rank")
     )
+    rank_table["common_pairs"] = int(len(common_pairs))
     rank_table.to_csv(output_dir / "mean_ranks.csv", index=False)
+    rank_table.to_csv(output_dir / "paired_mean_ranks.csv", index=False)
 
     comparisons: list[dict[str, object]] = []
     new_methods = sorted(
@@ -212,7 +255,7 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
                 )
             ax.set_xlabel("Dataset")
             ax.set_ylabel("Test ROC-AUC")
-            ax.set_title("Phase 7 per-dataset test ROC-AUC")
+            ax.set_title("Phase 7 paired per-dataset test ROC-AUC")
             ax.tick_params(axis="x", rotation=45)
             ax.legend(bbox_to_anchor=(1.02, 1), loc="upper left")
             fig.tight_layout()
@@ -224,7 +267,9 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
             ax.bar(rank_table["method"], rank_table["mean_rank"])
             ax.set_xlabel("Method")
             ax.set_ylabel("Mean rank (lower is better)")
-            ax.set_title("Phase 7 mean ranks")
+            ax.set_title(
+                f"Phase 7 paired mean ranks ({len(common_pairs)} common pairs)"
+            )
             ax.tick_params(axis="x", rotation=45)
             fig.tight_layout()
             fig.savefig(output_dir / "mean_rank.png", dpi=150)
@@ -237,12 +282,21 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
         "",
         f"- Completed benchmark runs included: **{included}**",
         f"- Completed status rows: **{completed_by_status}**",
+        f"- Common (dataset, seed) pairs shared by every method: **{len(common_pairs)}**",
         "",
-        "## Mean test ROC-AUC",
+        "## Paired mean test ROC-AUC",
         "",
         _markdown_table(mean_auc),
         "",
-        "## Mean rank",
+        "## All available runs (not paired)",
+        "",
+        _markdown_table(all_available_auc),
+        "",
+        "### All available per-dataset mean AUC (not paired)",
+        "",
+        _markdown_table(all_available_per_dataset),
+        "",
+        "## Paired mean rank",
         "",
         _markdown_table(rank_table),
         "",
@@ -259,6 +313,7 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
             "## Notes",
             "",
             "- The analysis joins only completed benchmark rows with the frozen Stage I CSVs.",
+            "- Paired mean AUC, per-dataset AUC, ranks, win/tie/loss, and Wilcoxon use only the common pairs with all methods.",
             "- Missing datasets, seeds, or methods are omitted from paired comparisons.",
             "- Higher test ROC-AUC and lower mean rank are better.",
         ]

@@ -185,3 +185,93 @@ def test_analysis_join_handles_partial_results(tmp_path: Path, monkeypatch):
         "xgboost_default",
     }
     assert summary["included_runs"] == 1
+
+
+def test_analysis_ranks_use_only_common_dataset_seed_pairs(
+    tmp_path: Path,
+    monkeypatch,
+):
+    results = tmp_path / "results.csv"
+    pd.DataFrame(
+        [
+            {
+                "dataset": "credit-g",
+                "seed": 0,
+                "method": "autopilot",
+                "test_auc": 0.80,
+                "cv_auc": 0.75,
+                "metric": "roc_auc",
+                "selected_model": "logistic",
+                "seconds": 1,
+                "planner_duplicate_rate": "",
+                "status": "completed",
+                "error": "",
+            },
+            {
+                "dataset": "credit-g",
+                "seed": 1,
+                "method": "autopilot",
+                "test_auc": 0.10,
+                "cv_auc": 0.10,
+                "metric": "roc_auc",
+                "selected_model": "logistic",
+                "seconds": 1,
+                "planner_duplicate_rate": "",
+                "status": "completed",
+                "error": "",
+            },
+        ]
+    ).to_csv(results, index=False)
+
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    pd.DataFrame(
+        [
+            {"dataset": "credit-g", "method": "plain", "seed": 0, "test_auc": 0.70},
+            {"dataset": "credit-g", "method": "plain", "seed": 2, "test_auc": 0.99},
+        ]
+    ).to_csv(stage_dir / "agent_results.csv", index=False)
+    pd.DataFrame(
+        columns=["dataset", "seed", "method", "test_auc"]
+    ).to_csv(stage_dir / "zoo_results.csv", index=False)
+    pd.DataFrame(
+        columns=["dataset", "seed", "method", "test_auc"]
+    ).to_csv(stage_dir / "baselines.csv", index=False)
+
+    monkeypatch.setattr(
+        "scripts.analyze_benchmark_v2.FROZEN_DIR",
+        stage_dir,
+    )
+
+    output = tmp_path / "analysis"
+    summary = analyze(results, output)
+
+    ranks = pd.read_csv(output / "paired_mean_ranks.csv")
+    paired_auc = pd.read_csv(output / "paired_mean_auc.csv")
+    all_auc = pd.read_csv(output / "all_available_mean_auc.csv")
+
+    assert int(ranks["common_pairs"].iloc[0]) == 1
+    autopilot_rank = ranks.loc[
+        ranks["method"].eq("autopilot"), "mean_rank"
+    ].iloc[0]
+    plain_rank = ranks.loc[
+        ranks["method"].eq("agent_plain"), "mean_rank"
+    ].iloc[0]
+    assert autopilot_rank == 1.0
+    assert plain_rank == 2.0
+
+    assert (
+        paired_auc.loc[
+            paired_auc["method"].eq("autopilot"), "mean_test_auc"
+        ].iloc[0]
+        == 0.80
+    )
+    assert (
+        all_auc.loc[
+            all_auc["method"].eq("autopilot"), "mean_test_auc"
+        ].iloc[0]
+        == 0.45
+    )
+    assert "- Common (dataset, seed) pairs shared by every method: **1**" in (
+        output / "summary.md"
+    ).read_text(encoding="utf-8")
