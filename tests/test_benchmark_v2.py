@@ -79,6 +79,21 @@ def test_worker_never_passes_stage_i_test_rows_to_search(monkeypatch):
         chosen = [type("Model", (), {"name": "logistic_regression"})()]
         chosen_cv = type("CV", (), {"mean": 0.82})()
         planner_details = {"reliability": {"duplicate_rate": 0.0}}
+        meta_features = {
+            "dataset_hash": "tiny-hash",
+            "features": [1.0] * 8,
+            "task_type": "binary",
+            "n_classes": 2,
+        }
+        memory_models = [
+            {"model_family": "logistic_regression", "cv_score": 0.82,
+             "best_parameters": {"C": 1.0}}
+        ]
+        warm_start_context = {
+            "retrieved_datasets": [],
+            "status": "disabled",
+        }
+        warm_start_suggestions = []
         X = None
         y = None
 
@@ -275,3 +290,123 @@ def test_analysis_ranks_use_only_common_dataset_seed_pairs(
     assert "- Common (dataset, seed) pairs shared by every method: **1**" in (
         output / "summary.md"
     ).read_text(encoding="utf-8")
+
+
+def test_leave_one_out_memory_excludes_heldout_and_failed_warm_is_retried(
+    tmp_path: Path,
+    monkeypatch,
+):
+    benchmark_dir = tmp_path / "benchmarks" / "v2"
+    benchmark_dir.mkdir(parents=True)
+    monkeypatch.setattr(run_benchmark_v2, "OUTPUT_DIR", benchmark_dir)
+    monkeypatch.setattr(
+        run_benchmark_v2,
+        "_load_config",
+        lambda: {
+            "datasets": [
+                "credit-g",
+                "credit-approval",
+                "diabetes",
+                "ilpd",
+                "wdbc",
+                "kc1",
+                "phoneme",
+                "blood-transfusion-service-center",
+            ]
+        },
+    )
+
+    saved: list[dict[str, object]] = []
+
+    def fake_save(metadata, memory_models, db_path=None):
+        saved.append(
+            {
+                "hash": metadata["dataset_hash"],
+                "models": memory_models,
+                "db": str(db_path),
+            }
+        )
+        return len(saved)
+
+    monkeypatch.setattr(
+        run_benchmark_v2.autopilot_meta,
+        "save_autopilot_run",
+        fake_save,
+    )
+
+    for dataset in (
+        "credit-approval",
+        "diabetes",
+        "ilpd",
+    ):
+        run_file = benchmark_dir / "runs" / dataset / "0" / "autopilot" / "run.json"
+        run_file.parent.mkdir(parents=True)
+        run_file.write_text(
+            '{"meta_features": {"dataset_hash": "'
+            + dataset
+            + '-hash", "features": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], "task_type": "binary", "n_classes": 2}, '
+            '"memory_models": [{"model_family": "logistic_regression", "cv_score": 0.8, "best_parameters": {"C": 1.0}}]}',
+            encoding="utf-8",
+        )
+
+    heldout_file = benchmark_dir / "runs" / "credit-g" / "0" / "autopilot" / "run.json"
+    heldout_file.parent.mkdir(parents=True)
+    heldout_file.write_text(
+        '{"meta_features": {"dataset_hash": "credit-g-hash", "features": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], "task_type": "binary", "n_classes": 2}, '
+        '"memory_models": [{"model_family": "logistic_regression", "cv_score": 0.9, "best_parameters": {"C": 1.0}}]}',
+        encoding="utf-8",
+    )
+
+    memory_path, memory_datasets = run_benchmark_v2._prepare_leave_one_out_memory(
+        "credit-g",
+        [0],
+    )
+    assert memory_datasets == ["credit-approval", "diabetes", "ilpd"]
+    assert all(item["hash"] != "credit-g-hash" for item in saved)
+
+    (benchmark_dir / "runs" / "ilpd" / "0" / "autopilot" / "run.json").unlink()
+    (benchmark_dir / "runs" / "credit-g" / "0" / "autopilot" / "run.json").unlink()
+    try:
+        run_benchmark_v2._prepare_leave_one_out_memory("ilpd", [0])
+    except RuntimeError as error:
+        assert "Warm-start memory is missing" in str(error)
+    else:
+        raise AssertionError("Warm memory should refuse a dataset with no entries")
+
+    csv_path = tmp_path / "warm.csv"
+    pd.DataFrame(
+        [
+            {
+                "dataset": "credit-g",
+                "seed": 0,
+                "method": "autopilot_warm",
+                "test_auc": "",
+                "cv_auc": "",
+                "metric": "roc_auc",
+                "selected_model": "",
+                "seconds": 1,
+                "planner_duplicate_rate": "",
+                "warm_memory_datasets": "",
+                "warm_start_used": "",
+                "status": "failed",
+                "error": "old failure",
+            },
+            {
+                "dataset": "credit-g",
+                "seed": 1,
+                "method": "autopilot_warm",
+                "test_auc": 0.8,
+                "cv_auc": 0.75,
+                "metric": "roc_auc",
+                "selected_model": "catboost",
+                "seconds": 1,
+                "planner_duplicate_rate": "",
+                "warm_memory_datasets": '["credit-approval"]',
+                "warm_start_used": "true",
+                "status": "completed",
+                "error": "",
+            },
+        ]
+    ).to_csv(csv_path, index=False)
+    finished = run_benchmark_v2._read_finished(csv_path)
+    assert finished == {("credit-g", 1, "autopilot_warm")}

@@ -5,8 +5,6 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import shutil
-import sqlite3
 import subprocess
 import sys
 import time
@@ -42,12 +40,13 @@ RESULT_COLUMNS = (
     "selected_model",
     "seconds",
     "planner_duplicate_rate",
+    "warm_memory_datasets",
+    "warm_start_used",
     "status",
     "error",
 )
 OUTPUT_DIR = PROJECT_ROOT / "benchmarks" / "v2"
 RESULTS_FILE = OUTPUT_DIR / "results.csv"
-SOURCE_MEMORY = PROJECT_ROOT / "data" / "memory.db"
 
 
 def _load_config() -> dict[str, Any]:
@@ -150,48 +149,52 @@ def _write_manifest(
 def _prepare_leave_one_out_memory(
     dataset: str,
     seeds: list[int],
-) -> Path:
-    if not SOURCE_MEMORY.is_file():
-        raise FileNotFoundError(
-            f"Stage I memory database not found: {SOURCE_MEMORY}"
-        )
+) -> tuple[Path, list[str]]:
     memory_dir = OUTPUT_DIR / "memory" / dataset
     memory_dir.mkdir(parents=True, exist_ok=True)
     memory_path = memory_dir / "memory.db"
-    shutil.copy2(SOURCE_MEMORY, memory_path)
+    if memory_path.exists():
+        memory_path.unlink()
 
-    heldout_hashes: set[str] = set()
-    for seed in seeds:
-        X_train, _, y_train, _ = load_dataset(dataset, seed)
-        metadata = autopilot_meta.compute_meta_features(
-            X_train, y_train, "binary"
+    config = _load_config()
+    memory_datasets: list[str] = []
+    for other_dataset in config["datasets"]:
+        if other_dataset == dataset:
+            continue
+        run_dir = OUTPUT_DIR / "runs" / other_dataset
+        if not run_dir.is_dir():
+            continue
+        for run_file in sorted(run_dir.glob("*/autopilot/run.json")):
+            try:
+                details = json.loads(run_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            metadata = details.get("meta_features")
+            memory_models = details.get("memory_models")
+            if not isinstance(metadata, dict) or not isinstance(memory_models, list):
+                continue
+            if not memory_models:
+                continue
+            autopilot_meta.save_autopilot_run(
+                metadata,
+                memory_models,
+                db_path=memory_path,
+            )
+            if other_dataset not in memory_datasets:
+                memory_datasets.append(other_dataset)
+
+    if len(memory_datasets) < 3:
+        raise RuntimeError(
+            "Warm-start memory is missing for fewer than 3 other datasets "
+            f"(held out {dataset!r}; found {memory_datasets}). "
+            "Re-run completed autopilot rows into a results/rerun file with "
+            "--rerun-completed so benchmarks/v2/runs/.../run.json is available."
         )
-        heldout_hashes.add(str(metadata["dataset_hash"]))
-
-    with sqlite3.connect(memory_path) as connection:
-        if heldout_hashes:
-            placeholders = ",".join("?" for _ in heldout_hashes)
-            run_ids = [
-                row[0]
-                for row in connection.execute(
-                    f"SELECT run_id FROM autopilot_runs "
-                    f"WHERE dataset_hash IN ({placeholders})",
-                    tuple(heldout_hashes),
-                )
-            ]
-            if run_ids:
-                placeholders = ",".join("?" for _ in run_ids)
-                connection.execute(
-                    f"DELETE FROM autopilot_model_results "
-                    f"WHERE run_id IN ({placeholders})",
-                    tuple(run_ids),
-                )
-                connection.execute(
-                    f"DELETE FROM autopilot_runs "
-                    f"WHERE run_id IN ({placeholders})",
-                    tuple(run_ids),
-                )
-    return memory_path
+    if dataset in memory_datasets:
+        raise RuntimeError(
+            f"Warm-start memory leaked held-out dataset {dataset!r}"
+        )
+    return memory_path, memory_datasets
 
 
 def _check_ollama(config: dict[str, Any]) -> None:
@@ -224,6 +227,8 @@ def _run_worker(
         "selected_model": "",
         "seconds": "",
         "planner_duplicate_rate": "",
+        "warm_memory_datasets": "",
+        "warm_start_used": "",
         "status": "failed",
         "error": "",
     }
@@ -251,8 +256,12 @@ def _run_worker(
 
         warm_db: Path | None = None
         warm_start = method == "autopilot_warm"
+        warm_memory_datasets: list[str] = []
         if warm_start:
-            warm_db = _prepare_leave_one_out_memory(dataset, seeds)
+            warm_db, warm_memory_datasets = _prepare_leave_one_out_memory(
+                dataset,
+                seeds,
+            )
 
         search = search_models(
             train,
@@ -287,12 +296,53 @@ def _run_worker(
             reliability = search.planner_details.get("reliability", {})
             planner_duplicate_rate = reliability.get("duplicate_rate", "")
 
+        warm_start_used = ""
+        if warm_start:
+            warm_start_used = str(
+                bool(
+                    search.warm_start_context.get("retrieved_datasets")
+                    or search.warm_start_suggestions
+                )
+            ).lower()
+
+        run_dir = (
+            OUTPUT_DIR
+            / "runs"
+            / dataset
+            / str(seed)
+            / method
+        )
+        run_dir.mkdir(parents=True, exist_ok=True)
+        run_details = {
+            "dataset": dataset,
+            "seed": seed,
+            "method": method,
+            "metric": "roc_auc",
+            "cv_auc": cv_auc,
+            "test_auc": float(test_auc),
+            "selected_model": selected_model,
+            "meta_features": search.meta_features,
+            "memory_models": search.memory_models,
+            "warm_start": {
+                "memory_datasets": warm_memory_datasets,
+                "used": warm_start_used,
+                "context": search.warm_start_context,
+                "suggestions": search.warm_start_suggestions,
+            },
+        }
+        (run_dir / "run.json").write_text(
+            json.dumps(run_details, indent=2),
+            encoding="utf-8",
+        )
+
         result.update(
             test_auc=float(test_auc),
             cv_auc=cv_auc,
             selected_model=selected_model,
             seconds=time.perf_counter() - started,
             planner_duplicate_rate=planner_duplicate_rate,
+            warm_memory_datasets=json.dumps(warm_memory_datasets),
+            warm_start_used=warm_start_used,
             status="completed",
         )
     except Exception as error:
@@ -354,6 +404,8 @@ def _run_subprocess(
         "selected_model": "",
         "seconds": per_run_timeout,
         "planner_duplicate_rate": "",
+        "warm_memory_datasets": "",
+        "warm_start_used": "",
         "status": "error",
         "error": str(error),
     }
@@ -372,6 +424,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-trials", type=int, default=30)
     parser.add_argument("--time-budget", type=float, default=300.0)
     parser.add_argument("--per-run-timeout", type=float, default=900.0)
+    parser.add_argument(
+        "--rerun-completed",
+        action="store_true",
+        help="ignore existing completed rows and write to a separate results file",
+    )
     parser.add_argument(
         "--results-file",
         help="CSV output path (default benchmarks/v2/results.csv)",
@@ -412,6 +469,16 @@ def main(argv: list[str] | None = None) -> int:
     if not csv_path.is_absolute():
         csv_path = PROJECT_ROOT / csv_path
 
+    if arguments.rerun_completed:
+        if not arguments.results_file:
+            parser.error(
+                "--rerun-completed requires --results-file to keep pass 1 results untouched"
+            )
+        if csv_path.resolve() == RESULTS_FILE.resolve():
+            parser.error(
+                "--rerun-completed refuses to overwrite benchmarks/v2/results.csv"
+            )
+
     _write_manifest(
         config,
         datasets,
@@ -421,7 +488,7 @@ def main(argv: list[str] | None = None) -> int:
         budget,
         arguments.per_run_timeout,
     )
-    finished = _read_finished(csv_path)
+    finished = set() if arguments.rerun_completed else _read_finished(csv_path)
     pending = [
         (dataset, seed, method)
         for dataset in datasets
