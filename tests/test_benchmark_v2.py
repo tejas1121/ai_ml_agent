@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -128,6 +129,7 @@ def test_worker_never_passes_stage_i_test_rows_to_search(monkeypatch):
             "status": "disabled",
         }
         warm_start_suggestions = []
+        tuning = []
         X = None
         y = None
 
@@ -324,6 +326,52 @@ def test_analysis_ranks_use_only_common_dataset_seed_pairs(
     assert "- Common (dataset, seed) pairs shared by every method: **1**" in (
         output / "summary.md"
     ).read_text(encoding="utf-8")
+
+
+def test_anytime_curves_use_saved_trial_history(tmp_path: Path):
+    from scripts.analyze_benchmark_v2 import _paired_anytime
+
+    for method, first_best, second_best in (
+        ("autopilot", 0.75, 0.80),
+        ("autopilot_warm", 0.78, 0.82),
+    ):
+        run_file = (
+            tmp_path
+            / "runs"
+            / "credit-g"
+            / "0"
+            / method
+            / "run.json"
+        )
+        run_file.parent.mkdir(parents=True)
+        run_file.write_text(
+            json.dumps({
+                "dataset": "credit-g",
+                "seed": 0,
+                "tuning": [
+                    {
+                        "model": "logistic",
+                        "trial_history": [
+                            {"trial": 0, "parameters": {}, "cv_score": 0.70},
+                            {"trial": 1, "parameters": {"C": 1}, "cv_score": first_best},
+                            {"trial": 2, "parameters": {"C": 2}, "cv_score": second_best},
+                        ],
+                    }
+                ],
+            }),
+            encoding="utf-8",
+        )
+
+    comparison, curves = _paired_anytime(
+        tmp_path,
+        "autopilot_warm",
+        "autopilot",
+    )
+
+    assert len(curves) == 10
+    checkpoint_1 = comparison.loc[comparison["trials"].eq(1)].iloc[0]
+    assert checkpoint_1["paired_runs"] == 1
+    assert abs(checkpoint_1["mean_difference"] - 0.03) < 1e-12
 
 
 def test_leave_one_out_memory_excludes_heldout_and_failed_warm_is_retried(

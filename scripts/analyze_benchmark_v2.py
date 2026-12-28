@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -116,6 +117,97 @@ def _wilcoxon_p(left: pd.Series, right: pd.Series) -> object:
     except ValueError:
         return ""
 
+
+def _run_anytime_scores(root: Path, method: str) -> pd.DataFrame:
+    rows: list[dict[str, object]] = []
+    for run_file in sorted(root.glob("runs/*/*/" + method + "/run.json")):
+        try:
+            details = json.loads(run_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        tuning = details.get("tuning")
+        if not isinstance(tuning, list) or not tuning:
+            continue
+        for checkpoint in (1, 3, 5, 10, 20):
+            checkpoint_scores: list[float] = []
+            for model in tuning:
+                history = model.get("trial_history")
+                if not isinstance(history, list):
+                    continue
+                scores = [
+                    float(item["cv_score"])
+                    for item in history
+                    if isinstance(item, dict)
+                    and isinstance(item.get("cv_score"), (int, float))
+                    and int(item.get("trial", 0)) <= checkpoint
+                ]
+                if scores:
+                    checkpoint_scores.append(max(scores))
+            if checkpoint_scores:
+                rows.append({
+                    "dataset": details.get("dataset", run_file.parts[-4]),
+                    "seed": int(details.get("seed", run_file.parts[-3]))
+                    if str(details.get("seed", run_file.parts[-3])).isdigit()
+                    else run_file.parts[-3],
+                    "method": method,
+                    "trials": checkpoint,
+                    "best_cv": max(checkpoint_scores),
+                })
+    return pd.DataFrame(rows)
+
+
+def _paired_anytime(
+    root: Path,
+    left_method: str,
+    right_method: str,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    left = _run_anytime_scores(root, left_method)
+    right = _run_anytime_scores(root, right_method)
+    if left.empty or right.empty:
+        columns = [
+            "trials",
+            "left_method",
+            "right_method",
+            "paired_runs",
+            "mean_difference",
+            "wilcoxon_p",
+        ]
+        return pd.DataFrame(columns=columns), pd.DataFrame(
+            columns=["dataset", "seed", "method", "trials", "best_cv"]
+        )
+    curves = left.merge(
+        right,
+        on=["dataset", "seed", "trials"],
+        suffixes=("_left", "_right"),
+        how="inner",
+    )
+    comparison_rows: list[dict[str, object]] = []
+    for checkpoint in (1, 3, 5, 10, 20):
+        subset = curves.loc[curves["trials"].eq(checkpoint)]
+        if subset.empty:
+            continue
+        differences = (
+            subset["best_cv_left"] - subset["best_cv_right"]
+        )
+        comparison_rows.append({
+            "trials": checkpoint,
+            "left_method": left_method,
+            "right_method": right_method,
+            "paired_runs": len(subset),
+            "mean_difference": float(differences.mean()),
+            "wilcoxon_p": _wilcoxon_p(
+                subset["best_cv_left"],
+                subset["best_cv_right"],
+            ),
+        })
+    curve_rows = pd.concat(
+        [
+            left.rename(columns={"method": "method"}),
+            right.rename(columns={"method": "method"}),
+        ],
+        ignore_index=True,
+    )
+    return pd.DataFrame(comparison_rows), curve_rows
 
 def _paired_ablation(
     benchmark: pd.DataFrame,
@@ -448,6 +540,20 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
         index=False,
     )
 
+    anytime_comparison, anytime_curves = _paired_anytime(
+        PROJECT_ROOT / "benchmarks" / "v2",
+        "autopilot_warm",
+        "autopilot",
+    )
+    anytime_comparison.to_csv(
+        output_dir / "anytime_comparisons.csv",
+        index=False,
+    )
+    anytime_curves.to_csv(
+        output_dir / "anytime_curves.csv",
+        index=False,
+    )
+
     if plt is not None:
         if not per_dataset.empty:
             fig, ax = plt.subplots(figsize=(12, 6))
@@ -511,6 +617,28 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
                 )
                 plt.close(fig)
 
+        if not anytime_curves.empty:
+            fig, ax = plt.subplots(figsize=(10, 5))
+            for method, group in anytime_curves.groupby("method"):
+                means = (
+                    group.groupby("trials", as_index=False)["best_cv"]
+                    .mean()
+                    .sort_values("trials")
+                )
+                ax.plot(
+                    means["trials"],
+                    means["best_cv"],
+                    marker="o",
+                    label=method,
+                )
+            ax.set_xlabel("Tuning trials")
+            ax.set_ylabel("Best paired CV ROC-AUC")
+            ax.set_title("Phase 7 warm vs plain anytime CV curves")
+            ax.legend()
+            fig.tight_layout()
+            fig.savefig(output_dir / "anytime_curves.png", dpi=150)
+            plt.close(fig)
+
     included = int(len(new))
     completed_by_status = len(new)
     lines = [
@@ -559,6 +687,10 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
             "### Per-dataset differences",
             "",
             _markdown_table(ablation_per_dataset),
+            "",
+            "## Anytime curves",
+            "",
+            _markdown_table(anytime_comparison),
             "",
             "## Notes",
             "",

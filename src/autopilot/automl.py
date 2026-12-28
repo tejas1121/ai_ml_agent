@@ -761,7 +761,8 @@ def run_automl(
                     "failed_trials": t.failed_trials, "seconds": round(t.seconds, 2),
                     "improved": t.improved, "best_parameters": t.best_parameters,
                     "warm_start_count": t.warm_start_count,
-                    "warm_start_trials": t.warm_start_trials}
+                    "warm_start_trials": t.warm_start_trials,
+                    "trial_history": t.trial_history}
                    for t in search.tuning],
         "autopilot_memory_run_id": memory_run_id,
         "warm_start": {

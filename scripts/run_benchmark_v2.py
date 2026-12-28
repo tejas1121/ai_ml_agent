@@ -409,6 +409,16 @@ def _run_worker(
             "selected_model": selected_model,
             "meta_features": search.meta_features,
             "memory_models": search.memory_models,
+            "tuning": [
+                {
+                    "model": tuning.model,
+                    "trials": tuning.trials,
+                    "improved": tuning.improved,
+                    "best_parameters": tuning.best_parameters,
+                    "trial_history": tuning.trial_history,
+                }
+                for tuning in search.tuning
+            ],
             "warm_start": {
                 "memory_datasets": warm_memory_datasets,
                 "used": warm_start_used,

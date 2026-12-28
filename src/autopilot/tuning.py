@@ -315,6 +315,7 @@ class TuningResult:
     best_parameters: dict[str, Any] = field(default_factory=dict)
     warm_start_trials: list[dict[str, Any]] = field(default_factory=list)
     warm_start_count: int = 0
+    trial_history: list[dict[str, Any]] = field(default_factory=list)
 
 
 def validate_warm_start_parameters(
@@ -348,6 +349,11 @@ def tune_model(
     metric = TASK_METRICS[data.report.task][0]
     start = time.perf_counter()
     state = {"best": default, "parameters": {}}
+    trial_history = [{
+        "trial": 0,
+        "parameters": {},
+        "cv_score": float(default.mean),
+    }]
 
     def check_time() -> None:
         if seconds is not None and time.perf_counter() - start >= seconds:
@@ -361,6 +367,11 @@ def tune_model(
         result = cross_validate_model(replace(default.model, estimator=estimator), data, check_time)
         if metric.best_first(result.mean) < metric.best_first(state["best"].mean):
             state.update(best=result, parameters=parameters)
+        trial_history.append({
+            "trial": int(trial.number) + 1,
+            "parameters": dict(parameters),
+            "cv_score": float(result.mean),
+        })
         return result.mean
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
@@ -397,6 +408,7 @@ def tune_model(
         TRIAL_LIMIT if finished >= target_trials else TIME_BUDGET,
         time.perf_counter() - start, state["parameters"], completed_warm_starts,
         len(warm_starts),
+        trial_history,
     )
 
 
