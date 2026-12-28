@@ -456,3 +456,118 @@ def test_leave_one_out_memory_excludes_heldout_and_failed_warm_is_retried(
     ).to_csv(csv_path, index=False)
     finished = run_benchmark_v2._read_finished(csv_path)
     assert finished == {("credit-g", 1, "autopilot_warm")}
+
+
+def test_latest_completed_rows_drive_direct_ablations(
+    tmp_path: Path,
+    monkeypatch,
+):
+    results = tmp_path / "results.csv"
+    rows = []
+    for seed in (0, 1):
+        rows.extend([
+            {
+                "dataset": "credit-g",
+                "seed": seed,
+                "method": "autopilot",
+                "test_auc": 0.80,
+                "cv_auc": 0.75,
+                "metric": "roc_auc",
+                "selected_model": "plain",
+                "seconds": 100,
+                "planner_duplicate_rate": "",
+                "warm_memory_datasets": "",
+                "warm_start_used": "",
+                "status": "completed",
+                "error": "",
+            },
+            {
+                "dataset": "credit-g",
+                "seed": seed,
+                "method": "autopilot_warm",
+                "test_auc": 0.70,
+                "cv_auc": 0.70,
+                "metric": "roc_auc",
+                "selected_model": "warm-old",
+                "seconds": 200,
+                "planner_duplicate_rate": "",
+                "warm_memory_datasets": "",
+                "warm_start_used": "true",
+                "status": "completed",
+                "error": "",
+            },
+        ])
+    rows.extend([
+        {
+            "dataset": "credit-g",
+            "seed": 0,
+            "method": "autopilot_warm",
+            "test_auc": 0.85,
+            "cv_auc": 0.82,
+            "metric": "roc_auc",
+            "selected_model": "warm-latest",
+            "seconds": 80,
+            "planner_duplicate_rate": "",
+            "warm_memory_datasets": '["credit-approval"]',
+            "warm_start_used": "true",
+            "status": "completed",
+            "error": "",
+        },
+        {
+            "dataset": "credit-g",
+            "seed": 0,
+            "method": "autopilot_warm",
+            "test_auc": "",
+            "cv_auc": "",
+            "metric": "roc_auc",
+            "selected_model": "",
+            "seconds": 999,
+            "planner_duplicate_rate": "",
+            "warm_memory_datasets": "",
+            "warm_start_used": "",
+            "status": "failed",
+            "error": "failed retry",
+        },
+    ])
+    pd.DataFrame(rows).to_csv(results, index=False)
+
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    for name in ("agent_results.csv", "zoo_results.csv", "baselines.csv"):
+        pd.DataFrame(
+            columns=["dataset", "seed", "method", "test_auc"]
+        ).to_csv(stage_dir / name, index=False)
+    monkeypatch.setattr(
+        "scripts.analyze_benchmark_v2.FROZEN_DIR",
+        stage_dir,
+    )
+
+    output = tmp_path / "analysis"
+    analyze(results, output)
+
+    auc = pd.read_csv(output / "direct_auc_ablations.csv")
+    warm_auc = auc.loc[auc["variant"].eq("autopilot_warm")].iloc[0]
+    assert warm_auc["paired_runs"] == 2
+    assert warm_auc["auc_wins"] == 1
+    assert warm_auc["auc_losses"] == 1
+    assert abs(warm_auc["mean_auc_difference"] - (-0.025)) < 1e-12
+
+    timing = pd.read_csv(output / "direct_time_ablations.csv")
+    warm_time = timing.loc[timing["variant"].eq("autopilot_warm")].iloc[0]
+    assert warm_time["paired_runs"] == 2
+    assert warm_time["variant_median_seconds"] == 140.0
+    assert warm_time["baseline_median_seconds"] == 100.0
+    assert warm_time["faster_count"] == 1
+    assert warm_time["slower_count"] == 1
+
+    joined = pd.read_csv(output / "joined_results.csv")
+    warm_rows = joined.loc[
+        joined["method"].eq("autopilot_warm"),
+        ["dataset", "seed", "test_auc"],
+    ]
+    assert len(warm_rows) == 2
+    latest = warm_rows.loc[
+        warm_rows["seed"].eq(0),
+        "test_auc",
+    ].iloc[0]
+    assert latest == 0.85

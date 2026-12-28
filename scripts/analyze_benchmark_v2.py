@@ -61,6 +61,16 @@ def _completed(path: Path) -> pd.DataFrame:
     frame = pd.read_csv(path)
     if "status" in frame.columns:
         frame = frame.loc[frame["status"].astype(str).eq("completed")].copy()
+    key_columns = {"dataset", "seed", "method"}
+    if key_columns.issubset(frame.columns):
+        frame = (
+            frame
+            .drop_duplicates(
+                subset=["dataset", "seed", "method"],
+                keep="last",
+            )
+            .copy()
+        )
     return frame
 
 
@@ -93,6 +103,152 @@ def _load_stage_i() -> pd.DataFrame:
     )
 
 
+def _wilcoxon_p(left: pd.Series, right: pd.Series) -> object:
+    if len(left) < 2:
+        return ""
+    try:
+        return float(wilcoxon(
+            left,
+            right,
+            zero_method="wilcox",
+            alternative="two-sided",
+        ).pvalue)
+    except ValueError:
+        return ""
+
+
+def _paired_ablation(
+    benchmark: pd.DataFrame,
+    variant: str,
+    baseline: str = "autopilot",
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Create paired AUC, time, and per-dataset ablation tables."""
+    columns = ["dataset", "seed", "test_auc", "seconds"]
+    left = benchmark.loc[
+        benchmark["method"].eq(variant),
+        columns,
+    ].rename(
+        columns={
+            "test_auc": "variant_auc",
+            "seconds": "variant_seconds",
+        }
+    )
+    right = benchmark.loc[
+        benchmark["method"].eq(baseline),
+        columns,
+    ].rename(
+        columns={
+            "test_auc": "baseline_auc",
+            "seconds": "baseline_seconds",
+        }
+    )
+    paired = left.merge(
+        right,
+        on=["dataset", "seed"],
+        how="inner",
+    )
+    if paired.empty:
+        auc_table = pd.DataFrame(
+            columns=[
+                "variant",
+                "baseline",
+                "paired_runs",
+                "auc_wins",
+                "auc_ties",
+                "auc_losses",
+                "mean_auc_difference",
+                "auc_wilcoxon_p",
+            ]
+        )
+        time_table = pd.DataFrame(
+            columns=[
+                "variant",
+                "baseline",
+                "paired_runs",
+                "variant_median_seconds",
+                "baseline_median_seconds",
+                "variant_total_seconds",
+                "baseline_total_seconds",
+                "faster_count",
+                "slower_count",
+                "time_ties",
+                "mean_time_difference",
+                "median_time_difference",
+                "time_wilcoxon_p",
+            ]
+        )
+        per_dataset = pd.DataFrame(
+            columns=[
+                "dataset",
+                "variant",
+                "baseline",
+                "paired_runs",
+                "mean_auc_difference",
+                "median_time_difference",
+            ]
+        )
+        return auc_table, time_table, per_dataset
+
+    paired["auc_difference"] = paired["variant_auc"] - paired["baseline_auc"]
+    auc_wins = int((paired["auc_difference"] > 1e-12).sum())
+    auc_ties = int((paired["auc_difference"].abs() <= 1e-12).sum())
+    auc_losses = int((paired["auc_difference"] < -1e-12).sum())
+    auc_table = pd.DataFrame(
+        [{
+            "variant": variant,
+            "baseline": baseline,
+            "paired_runs": len(paired),
+            "auc_wins": auc_wins,
+            "auc_ties": auc_ties,
+            "auc_losses": auc_losses,
+            "mean_auc_difference": float(paired["auc_difference"].mean()),
+            "auc_wilcoxon_p": _wilcoxon_p(
+                paired["variant_auc"],
+                paired["baseline_auc"],
+            ),
+        }]
+    )
+
+    paired["time_difference"] = (
+        paired["variant_seconds"] - paired["baseline_seconds"]
+    )
+    faster = int((paired["time_difference"] < -1e-12).sum())
+    slower = int((paired["time_difference"] > 1e-12).sum())
+    time_ties = int((paired["time_difference"].abs() <= 1e-12).sum())
+    time_table = pd.DataFrame(
+        [{
+            "variant": variant,
+            "baseline": baseline,
+            "paired_runs": len(paired),
+            "variant_median_seconds": float(paired["variant_seconds"].median()),
+            "baseline_median_seconds": float(paired["baseline_seconds"].median()),
+            "variant_total_seconds": float(paired["variant_seconds"].sum()),
+            "baseline_total_seconds": float(paired["baseline_seconds"].sum()),
+            "faster_count": faster,
+            "slower_count": slower,
+            "time_ties": time_ties,
+            "mean_time_difference": float(paired["time_difference"].mean()),
+            "median_time_difference": float(paired["time_difference"].median()),
+            "time_wilcoxon_p": _wilcoxon_p(
+                paired["variant_seconds"],
+                paired["baseline_seconds"],
+            ),
+        }]
+    )
+
+    per_dataset = (
+        paired.groupby("dataset", as_index=False)
+        .agg(
+            paired_runs=("dataset", "size"),
+            mean_auc_difference=("auc_difference", "mean"),
+            mean_time_difference=("time_difference", "mean"),
+            median_time_difference=("time_difference", "median"),
+        )
+    )
+    per_dataset.insert(1, "variant", variant)
+    per_dataset.insert(2, "baseline", baseline)
+    return auc_table, time_table, per_dataset
+
 def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
     output_dir.mkdir(parents=True, exist_ok=True)
     new = _completed(results_path)
@@ -100,6 +256,8 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
     if not new.empty:
         new = new.rename(columns={"test_auc": "test_auc"}).copy()
         new["test_auc"] = pd.to_numeric(new["test_auc"], errors="coerce")
+        if "seconds" in new.columns:
+            new["seconds"] = pd.to_numeric(new["seconds"], errors="coerce")
     combined = pd.concat(
         [
             stage_i,
@@ -243,6 +401,53 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
     comparisons_frame = pd.DataFrame(comparisons)
     comparisons_frame.to_csv(output_dir / "comparisons.csv", index=False)
 
+    benchmark = new[
+        ["dataset", "seed", "method", "test_auc", "seconds"]
+    ].copy() if not new.empty and {"seconds", "test_auc", "dataset", "seed", "method"}.issubset(new.columns) else pd.DataFrame(
+        columns=["dataset", "seed", "method", "test_auc", "seconds"]
+    )
+    benchmark["test_auc"] = pd.to_numeric(
+        benchmark["test_auc"], errors="coerce"
+    )
+    benchmark["seconds"] = pd.to_numeric(
+        benchmark["seconds"], errors="coerce"
+    )
+    benchmark = benchmark.dropna(subset=["test_auc", "seconds"])
+
+    ablation_auc_frames: list[pd.DataFrame] = []
+    ablation_time_frames: list[pd.DataFrame] = []
+    ablation_per_dataset_frames: list[pd.DataFrame] = []
+    for variant in ("autopilot_warm", "autopilot_planner"):
+        auc_frame, time_frame, per_dataset_frame = _paired_ablation(
+            benchmark,
+            variant,
+            "autopilot",
+        )
+        ablation_auc_frames.append(auc_frame)
+        ablation_time_frames.append(time_frame)
+        ablation_per_dataset_frames.append(per_dataset_frame)
+
+    ablation_auc = pd.concat(
+        ablation_auc_frames,
+        ignore_index=True,
+    ) if ablation_auc_frames else pd.DataFrame()
+    ablation_time = pd.concat(
+        ablation_time_frames,
+        ignore_index=True,
+    ) if ablation_time_frames else pd.DataFrame()
+    ablation_per_dataset = pd.concat(
+        ablation_per_dataset_frames,
+        ignore_index=True,
+    ) if ablation_per_dataset_frames else pd.DataFrame()
+    ablation_auc.to_csv(output_dir / "ablations.csv", index=False)
+    ablation_auc.to_csv(output_dir / "direct_auc_ablations.csv", index=False)
+    ablation_time.to_csv(output_dir / "time_ablations.csv", index=False)
+    ablation_time.to_csv(output_dir / "direct_time_ablations.csv", index=False)
+    ablation_per_dataset.to_csv(
+        output_dir / "per_dataset_time.csv",
+        index=False,
+    )
+
     if plt is not None:
         if not per_dataset.empty:
             fig, ax = plt.subplots(figsize=(12, 6))
@@ -274,6 +479,37 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
             fig.tight_layout()
             fig.savefig(output_dir / "mean_rank.png", dpi=150)
             plt.close(fig)
+
+        if not ablation_per_dataset.empty:
+            for variant, group in ablation_per_dataset.groupby("variant"):
+                fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+                axes[0].bar(
+                    group["dataset"],
+                    group["mean_auc_difference"],
+                )
+                axes[0].axhline(0, color="black", linewidth=1)
+                axes[0].set_title(f"{variant} minus plain: mean AUC difference")
+                axes[0].set_ylabel("AUC difference")
+                axes[0].tick_params(axis="x", rotation=45)
+
+                axes[1].bar(
+                    group["dataset"],
+                    group["median_time_difference"],
+                )
+                axes[1].axhline(0, color="black", linewidth=1)
+                axes[1].set_title(
+                    f"{variant} minus plain: median time difference"
+                )
+                axes[1].set_ylabel("Seconds difference")
+                axes[1].tick_params(axis="x", rotation=45)
+
+                fig.tight_layout()
+                suffix = variant.replace("autopilot_", "")
+                fig.savefig(
+                    output_dir / f"{suffix}_minus_plain_differences.png",
+                    dpi=150,
+                )
+                plt.close(fig)
 
     included = int(len(new))
     completed_by_status = len(new)
@@ -310,10 +546,27 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
     lines.extend(
         [
             "",
+            "## Direct ablations: variant versus plain",
+            "",
+            "### Paired AUC comparison",
+            "",
+            _markdown_table(ablation_auc),
+            "",
+            "### Paired runtime comparison",
+            "",
+            _markdown_table(ablation_time),
+            "",
+            "### Per-dataset differences",
+            "",
+            _markdown_table(ablation_per_dataset),
+            "",
             "## Notes",
             "",
             "- The analysis joins only completed benchmark rows with the frozen Stage I CSVs.",
+            "- Duplicate benchmark rows are ignored; only the latest completed `(dataset, seed, method)` row is used.",
             "- Paired mean AUC, per-dataset AUC, ranks, win/tie/loss, and Wilcoxon use only the common pairs with all methods.",
+            "- Direct ablations compare warm/planner against plain only on shared `(dataset, seed)` pairs.",
+            "- Negative time differences mean the variant was faster than plain.",
             "- Missing datasets, seeds, or methods are omitted from paired comparisons.",
             "- Higher test ROC-AUC and lower mean rank are better.",
         ]
