@@ -45,8 +45,51 @@ RESULT_COLUMNS = (
     "status",
     "error",
 )
+OLD_RESULT_COLUMNS = (
+    "dataset",
+    "seed",
+    "method",
+    "test_auc",
+    "cv_auc",
+    "metric",
+    "selected_model",
+    "seconds",
+    "planner_duplicate_rate",
+    "status",
+    "error",
+)
 OUTPUT_DIR = PROJECT_ROOT / "benchmarks" / "v2"
 RESULTS_FILE = OUTPUT_DIR / "results.csv"
+
+
+def _upgrade_results_header(csv_path: Path) -> bool:
+    """Rewrite an old pass-1 results file under the current header."""
+    if not csv_path.exists() or csv_path.stat().st_size == 0:
+        return False
+    with csv_path.open("r", newline="", encoding="utf-8") as result_file:
+        reader = csv.DictReader(result_file)
+        fieldnames = reader.fieldnames
+        rows = list(reader)
+    if fieldnames == list(OLD_RESULT_COLUMNS):
+        backup_path = csv_path.with_name("results_pass1_backup.csv")
+        if csv_path.resolve() == RESULTS_FILE.resolve() and not backup_path.exists():
+            import shutil
+
+            shutil.copy2(csv_path, backup_path)
+        with csv_path.open("w", newline="", encoding="utf-8") as result_file:
+            writer = csv.DictWriter(result_file, fieldnames=RESULT_COLUMNS)
+            writer.writeheader()
+            for row in rows:
+                upgraded = dict(row)
+                upgraded["warm_memory_datasets"] = ""
+                upgraded["warm_start_used"] = ""
+                writer.writerow(upgraded)
+        return True
+    if fieldnames != list(RESULT_COLUMNS):
+        raise ValueError(
+            f"Unexpected columns in {csv_path}: {fieldnames!r}"
+        )
+    return False
 
 
 def _load_config() -> dict[str, Any]:
@@ -59,6 +102,7 @@ def _load_config() -> dict[str, Any]:
 def _read_finished(csv_path: Path) -> set[tuple[str, int, str]]:
     if not csv_path.exists() or csv_path.stat().st_size == 0:
         return set()
+    _upgrade_results_header(csv_path)
     with csv_path.open("r", newline="", encoding="utf-8") as result_file:
         reader = csv.DictReader(result_file)
         if reader.fieldnames != list(RESULT_COLUMNS):
@@ -74,6 +118,7 @@ def _read_finished(csv_path: Path) -> set[tuple[str, int, str]]:
 
 def _append_result(csv_path: Path, result: dict[str, Any]) -> None:
     csv_path.parent.mkdir(parents=True, exist_ok=True)
+    _upgrade_results_header(csv_path)
     write_header = not csv_path.exists() or csv_path.stat().st_size == 0
     with csv_path.open("a", newline="", encoding="utf-8") as result_file:
         writer = csv.DictWriter(result_file, fieldnames=RESULT_COLUMNS)
@@ -149,7 +194,7 @@ def _write_manifest(
 def _prepare_leave_one_out_memory(
     dataset: str,
     seeds: list[int],
-) -> tuple[Path, list[str]]:
+) -> tuple[Path, list[str], dict[str, int]]:
     memory_dir = OUTPUT_DIR / "memory" / dataset
     memory_dir.mkdir(parents=True, exist_ok=True)
     memory_path = memory_dir / "memory.db"
@@ -157,7 +202,18 @@ def _prepare_leave_one_out_memory(
         memory_path.unlink()
 
     config = _load_config()
+    rerun_path = OUTPUT_DIR / "results_rerun.csv"
+    rerun_pairs: set[tuple[str, int]] = set()
+    if rerun_path.is_file():
+        with rerun_path.open("r", newline="", encoding="utf-8") as rerun_file:
+            rerun_rows = csv.DictReader(rerun_file)
+            for row in rerun_rows:
+                if row.get("status") == "completed" and row.get("method") == "autopilot":
+                    rerun_pairs.add((row["dataset"], int(row["seed"])))
+
     memory_datasets: list[str] = []
+    entry_count = 0
+    tuned_config_count = 0
     for other_dataset in config["datasets"]:
         if other_dataset == dataset:
             continue
@@ -166,6 +222,13 @@ def _prepare_leave_one_out_memory(
             continue
         for run_file in sorted(run_dir.glob("*/autopilot/run.json")):
             try:
+                seed_text = run_file.parent.parent.name
+                seed = int(seed_text)
+            except (TypeError, ValueError):
+                continue
+            if (other_dataset, seed) not in rerun_pairs:
+                continue
+            try:
                 details = json.loads(run_file.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 continue
@@ -173,16 +236,34 @@ def _prepare_leave_one_out_memory(
             memory_models = details.get("memory_models")
             if not isinstance(metadata, dict) or not isinstance(memory_models, list):
                 continue
-            if not memory_models:
+            tuned_models = [
+                model
+                for model in memory_models
+                if isinstance(model, dict)
+                and isinstance(model.get("best_parameters"), dict)
+                and bool(model["best_parameters"])
+            ]
+            if not tuned_models:
                 continue
             autopilot_meta.save_autopilot_run(
                 metadata,
-                memory_models,
+                tuned_models,
                 db_path=memory_path,
             )
+            entry_count += len(tuned_models)
+            tuned_config_count += len(tuned_models)
             if other_dataset not in memory_datasets:
                 memory_datasets.append(other_dataset)
 
+    summary = {
+        "entries": entry_count,
+        "tuned_configs": tuned_config_count,
+    }
+    print(
+        f"[memory] held_out={dataset} datasets={memory_datasets} "
+        f"entries={entry_count} tuned configs={tuned_config_count}",
+        flush=True,
+    )
     if len(memory_datasets) < 3:
         raise RuntimeError(
             "Warm-start memory is missing for fewer than 3 other datasets "
@@ -194,7 +275,12 @@ def _prepare_leave_one_out_memory(
         raise RuntimeError(
             f"Warm-start memory leaked held-out dataset {dataset!r}"
         )
-    return memory_path, memory_datasets
+    if tuned_config_count == 0:
+        raise RuntimeError(
+            "Warm-start memory has no tuned non-empty configs; "
+            "marking this row error instead of running."
+        )
+    return memory_path, memory_datasets, summary
 
 
 def _check_ollama(config: dict[str, Any]) -> None:
@@ -258,7 +344,7 @@ def _run_worker(
         warm_start = method == "autopilot_warm"
         warm_memory_datasets: list[str] = []
         if warm_start:
-            warm_db, warm_memory_datasets = _prepare_leave_one_out_memory(
+            warm_db, warm_memory_datasets, _ = _prepare_leave_one_out_memory(
                 dataset,
                 seeds,
             )

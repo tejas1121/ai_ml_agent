@@ -52,6 +52,40 @@ def test_runner_resume_skips_only_completed_rows(tmp_path: Path):
     assert finished == {("tiny", 0, "autopilot")}
 
 
+def test_old_pass1_header_is_upgraded_by_name(tmp_path: Path):
+    csv_path = tmp_path / "results.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as result_file:
+        writer = csv.DictWriter(
+            result_file,
+            fieldnames=run_benchmark_v2.OLD_RESULT_COLUMNS,
+        )
+        writer.writeheader()
+        writer.writerow(
+            {
+                "dataset": "tiny",
+                "seed": 0,
+                "method": "autopilot_warm",
+                "test_auc": "",
+                "cv_auc": "",
+                "metric": "roc_auc",
+                "selected_model": "",
+                "seconds": 1,
+                "planner_duplicate_rate": "",
+                "status": "failed",
+                "error": "old pass-1 failure",
+            }
+        )
+
+    upgraded = run_benchmark_v2._upgrade_results_header(csv_path)
+    assert upgraded is True
+    frame = pd.read_csv(csv_path)
+    assert list(frame.columns) == list(run_benchmark_v2.RESULT_COLUMNS)
+    assert pd.isna(frame.iloc[0]["warm_memory_datasets"])
+    assert pd.isna(frame.iloc[0]["warm_start_used"])
+    assert frame.iloc[0]["error"] == "old pass-1 failure"
+    assert run_benchmark_v2._read_finished(csv_path) == set()
+
+
 def test_worker_never_passes_stage_i_test_rows_to_search(monkeypatch):
     train = pd.DataFrame({"x": [1, 2, 3, 4]}, index=[10, 11, 12, 13])
     test = pd.DataFrame({"x": [5, 6]}, index=[20, 21])
@@ -349,6 +383,17 @@ def test_leave_one_out_memory_excludes_heldout_and_failed_warm_is_retried(
             encoding="utf-8",
         )
 
+    rerun_path = benchmark_dir / "results_rerun.csv"
+    rerun_rows = [
+        {"dataset": dataset, "seed": 0, "method": "autopilot",
+         "status": "completed", "test_auc": 0.8, "cv_auc": 0.75,
+         "metric": "roc_auc", "selected_model": "logistic",
+         "seconds": 1, "planner_duplicate_rate": "",
+         "warm_memory_datasets": "", "warm_start_used": "", "error": ""}
+        for dataset in ("credit-approval", "diabetes", "ilpd")
+    ]
+    pd.DataFrame(rerun_rows).to_csv(rerun_path, index=False)
+
     heldout_file = benchmark_dir / "runs" / "credit-g" / "0" / "autopilot" / "run.json"
     heldout_file.parent.mkdir(parents=True)
     heldout_file.write_text(
@@ -357,11 +402,12 @@ def test_leave_one_out_memory_excludes_heldout_and_failed_warm_is_retried(
         encoding="utf-8",
     )
 
-    memory_path, memory_datasets = run_benchmark_v2._prepare_leave_one_out_memory(
+    memory_path, memory_datasets, memory_summary = run_benchmark_v2._prepare_leave_one_out_memory(
         "credit-g",
         [0],
     )
     assert memory_datasets == ["credit-approval", "diabetes", "ilpd"]
+    assert memory_summary["tuned_configs"] == 3
     assert all(item["hash"] != "credit-g-hash" for item in saved)
 
     (benchmark_dir / "runs" / "ilpd" / "0" / "autopilot" / "run.json").unlink()
