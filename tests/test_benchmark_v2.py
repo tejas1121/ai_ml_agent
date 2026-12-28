@@ -1,0 +1,573 @@
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+
+import pandas as pd
+from scripts import run_benchmark_v2
+from scripts.analyze_benchmark_v2 import analyze
+
+
+def test_runner_resume_skips_only_completed_rows(tmp_path: Path):
+    csv_path = tmp_path / "results.csv"
+    run_benchmark_v2.RESULT_COLUMNS
+    with csv_path.open("w", newline="", encoding="utf-8") as result_file:
+        writer = csv.DictWriter(
+            result_file,
+            fieldnames=run_benchmark_v2.RESULT_COLUMNS,
+        )
+        writer.writeheader()
+        writer.writerow(
+            {
+                "dataset": "tiny",
+                "seed": 0,
+                "method": "autopilot",
+                "test_auc": 0.8,
+                "cv_auc": 0.75,
+                "metric": "roc_auc",
+                "selected_model": "logistic",
+                "seconds": 1,
+                "planner_duplicate_rate": "",
+                "status": "completed",
+                "error": "",
+            }
+        )
+        writer.writerow(
+            {
+                "dataset": "tiny",
+                "seed": 1,
+                "method": "autopilot",
+                "test_auc": "",
+                "cv_auc": "",
+                "metric": "roc_auc",
+                "selected_model": "",
+                "seconds": 1,
+                "planner_duplicate_rate": "",
+                "status": "error",
+                "error": "Ollama unavailable",
+            }
+        )
+
+    finished = run_benchmark_v2._read_finished(csv_path)
+    assert finished == {("tiny", 0, "autopilot")}
+
+
+def test_old_pass1_header_is_upgraded_by_name(tmp_path: Path):
+    csv_path = tmp_path / "results.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as result_file:
+        writer = csv.DictWriter(
+            result_file,
+            fieldnames=run_benchmark_v2.OLD_RESULT_COLUMNS,
+        )
+        writer.writeheader()
+        writer.writerow(
+            {
+                "dataset": "tiny",
+                "seed": 0,
+                "method": "autopilot_warm",
+                "test_auc": "",
+                "cv_auc": "",
+                "metric": "roc_auc",
+                "selected_model": "",
+                "seconds": 1,
+                "planner_duplicate_rate": "",
+                "status": "failed",
+                "error": "old pass-1 failure",
+            }
+        )
+
+    upgraded = run_benchmark_v2._upgrade_results_header(csv_path)
+    assert upgraded is True
+    frame = pd.read_csv(csv_path)
+    assert list(frame.columns) == list(run_benchmark_v2.RESULT_COLUMNS)
+    assert pd.isna(frame.iloc[0]["warm_memory_datasets"])
+    assert pd.isna(frame.iloc[0]["warm_start_used"])
+    assert frame.iloc[0]["error"] == "old pass-1 failure"
+    assert run_benchmark_v2._read_finished(csv_path) == set()
+
+
+def test_worker_never_passes_stage_i_test_rows_to_search(monkeypatch):
+    train = pd.DataFrame({"x": [1, 2, 3, 4]}, index=[10, 11, 12, 13])
+    test = pd.DataFrame({"x": [5, 6]}, index=[20, 21])
+    y_train = pd.Series([0, 1, 0, 1], index=train.index)
+    y_test = pd.Series([0, 1], index=test.index)
+
+    monkeypatch.setattr(
+        run_benchmark_v2,
+        "load_dataset",
+        lambda dataset, seed: (train, test, y_train, y_test),
+    )
+    monkeypatch.setattr(
+        run_benchmark_v2,
+        "_load_config",
+        lambda: {
+            "cv_folds": 5,
+            "llm": {"base_url": "http://localhost:11434"},
+        },
+    )
+
+    seen: dict[str, object] = {}
+
+    class FakeSearch:
+        report = type("Report", (), {"task": "binary"})()
+        chosen = [type("Model", (), {"name": "logistic_regression"})()]
+        chosen_cv = type("CV", (), {"mean": 0.82})()
+        planner_details = {"reliability": {"duplicate_rate": 0.0}}
+        meta_features = {
+            "dataset_hash": "tiny-hash",
+            "features": [1.0] * 8,
+            "task_type": "binary",
+            "n_classes": 2,
+        }
+        memory_models = [
+            {"model_family": "logistic_regression", "cv_score": 0.82,
+             "best_parameters": {"C": 1.0}}
+        ]
+        warm_start_context = {
+            "retrieved_datasets": [],
+            "status": "disabled",
+        }
+        warm_start_suggestions = []
+        X = None
+        y = None
+
+    def fake_search_models(frame, target, task, **kwargs):
+        seen["frame"] = frame.copy()
+        seen["target"] = target
+        seen["search_kwargs"] = kwargs
+        fake = FakeSearch()
+        fake.X = frame.drop(columns=[target]).copy()
+        fake.y = frame[target].to_numpy()
+        return fake
+
+    class FakePipeline:
+        def fit(self, X, y):
+            seen["fit_ids"] = set(X.index)
+            seen["fit_rows"] = len(X)
+            return self
+
+    monkeypatch.setattr(
+        run_benchmark_v2,
+        "search_models",
+        fake_search_models,
+    )
+    monkeypatch.setattr(
+        run_benchmark_v2,
+        "final_pipeline",
+        lambda report, chosen: FakePipeline(),
+    )
+    monkeypatch.setattr(
+        run_benchmark_v2,
+        "score_on_test",
+        lambda pipeline, test_frame, search: (0.9, 0.8),
+    )
+
+    result = run_benchmark_v2._run_worker(
+        "tiny",
+        0,
+        "autopilot",
+        max_trials=1,
+        time_budget=10,
+        seeds=[0],
+    )
+
+    assert result["status"] == "completed"
+    assert set(seen["frame"].index) == {10, 11, 12, 13}
+    assert seen["fit_ids"] == {10, 11, 12, 13}
+    assert seen["fit_rows"] == 4
+    assert seen["search_kwargs"]["folds"] == 5
+
+
+def test_analysis_join_handles_partial_results(tmp_path: Path, monkeypatch):
+    results = tmp_path / "results.csv"
+    pd.DataFrame(
+        [
+            {
+                "dataset": "credit-g",
+                "seed": 0,
+                "method": "autopilot",
+                "test_auc": 0.85,
+                "cv_auc": 0.80,
+                "metric": "roc_auc",
+                "selected_model": "catboost",
+                "seconds": 2,
+                "planner_duplicate_rate": "",
+                "status": "completed",
+                "error": "",
+            }
+        ]
+    ).to_csv(results, index=False)
+
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    pd.DataFrame(
+        [
+            {"dataset": "credit-g", "method": "plain", "seed": 0, "test_auc": 0.84},
+        ]
+    ).to_csv(stage_dir / "agent_results.csv", index=False)
+    pd.DataFrame(
+        [
+            {"dataset": "credit-g", "method": "xgboost_default", "seed": 0, "test_auc": 0.83},
+            {"dataset": "credit-g", "method": "autogluon", "seed": 0, "test_auc": 0.82},
+        ]
+    ).to_csv(stage_dir / "baselines.csv", index=False)
+    pd.DataFrame(
+        [
+            {"dataset": "credit-g", "method": "zoo", "seed": 0, "test_auc": 0.81},
+        ]
+    ).to_csv(stage_dir / "zoo_results.csv", index=False)
+    monkeypatch.setattr(run_benchmark_v2, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(
+        "scripts.analyze_benchmark_v2.FROZEN_DIR",
+        stage_dir,
+    )
+
+    output = tmp_path / "analysis"
+    summary = analyze(results, output)
+
+    joined = pd.read_csv(output / "joined_results.csv")
+    assert set(joined["method"]) >= {
+        "autopilot",
+        "agent_plain",
+        "zoo",
+        "autogluon",
+        "xgboost_default",
+    }
+    assert summary["included_runs"] == 1
+
+
+def test_analysis_ranks_use_only_common_dataset_seed_pairs(
+    tmp_path: Path,
+    monkeypatch,
+):
+    results = tmp_path / "results.csv"
+    pd.DataFrame(
+        [
+            {
+                "dataset": "credit-g",
+                "seed": 0,
+                "method": "autopilot",
+                "test_auc": 0.80,
+                "cv_auc": 0.75,
+                "metric": "roc_auc",
+                "selected_model": "logistic",
+                "seconds": 1,
+                "planner_duplicate_rate": "",
+                "status": "completed",
+                "error": "",
+            },
+            {
+                "dataset": "credit-g",
+                "seed": 1,
+                "method": "autopilot",
+                "test_auc": 0.10,
+                "cv_auc": 0.10,
+                "metric": "roc_auc",
+                "selected_model": "logistic",
+                "seconds": 1,
+                "planner_duplicate_rate": "",
+                "status": "completed",
+                "error": "",
+            },
+        ]
+    ).to_csv(results, index=False)
+
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    pd.DataFrame(
+        [
+            {"dataset": "credit-g", "method": "plain", "seed": 0, "test_auc": 0.70},
+            {"dataset": "credit-g", "method": "plain", "seed": 2, "test_auc": 0.99},
+        ]
+    ).to_csv(stage_dir / "agent_results.csv", index=False)
+    pd.DataFrame(
+        columns=["dataset", "seed", "method", "test_auc"]
+    ).to_csv(stage_dir / "zoo_results.csv", index=False)
+    pd.DataFrame(
+        columns=["dataset", "seed", "method", "test_auc"]
+    ).to_csv(stage_dir / "baselines.csv", index=False)
+
+    monkeypatch.setattr(
+        "scripts.analyze_benchmark_v2.FROZEN_DIR",
+        stage_dir,
+    )
+
+    output = tmp_path / "analysis"
+    summary = analyze(results, output)
+
+    ranks = pd.read_csv(output / "paired_mean_ranks.csv")
+    paired_auc = pd.read_csv(output / "paired_mean_auc.csv")
+    all_auc = pd.read_csv(output / "all_available_mean_auc.csv")
+
+    assert int(ranks["common_pairs"].iloc[0]) == 1
+    autopilot_rank = ranks.loc[
+        ranks["method"].eq("autopilot"), "mean_rank"
+    ].iloc[0]
+    plain_rank = ranks.loc[
+        ranks["method"].eq("agent_plain"), "mean_rank"
+    ].iloc[0]
+    assert autopilot_rank == 1.0
+    assert plain_rank == 2.0
+
+    assert (
+        paired_auc.loc[
+            paired_auc["method"].eq("autopilot"), "mean_test_auc"
+        ].iloc[0]
+        == 0.80
+    )
+    assert (
+        all_auc.loc[
+            all_auc["method"].eq("autopilot"), "mean_test_auc"
+        ].iloc[0]
+        == 0.45
+    )
+    assert "- Common (dataset, seed) pairs shared by every method: **1**" in (
+        output / "summary.md"
+    ).read_text(encoding="utf-8")
+
+
+def test_leave_one_out_memory_excludes_heldout_and_failed_warm_is_retried(
+    tmp_path: Path,
+    monkeypatch,
+):
+    benchmark_dir = tmp_path / "benchmarks" / "v2"
+    benchmark_dir.mkdir(parents=True)
+    monkeypatch.setattr(run_benchmark_v2, "OUTPUT_DIR", benchmark_dir)
+    monkeypatch.setattr(
+        run_benchmark_v2,
+        "_load_config",
+        lambda: {
+            "datasets": [
+                "credit-g",
+                "credit-approval",
+                "diabetes",
+                "ilpd",
+                "wdbc",
+                "kc1",
+                "phoneme",
+                "blood-transfusion-service-center",
+            ]
+        },
+    )
+
+    saved: list[dict[str, object]] = []
+
+    def fake_save(metadata, memory_models, db_path=None):
+        saved.append(
+            {
+                "hash": metadata["dataset_hash"],
+                "models": memory_models,
+                "db": str(db_path),
+            }
+        )
+        return len(saved)
+
+    monkeypatch.setattr(
+        run_benchmark_v2.autopilot_meta,
+        "save_autopilot_run",
+        fake_save,
+    )
+
+    for dataset in (
+        "credit-approval",
+        "diabetes",
+        "ilpd",
+    ):
+        run_file = benchmark_dir / "runs" / dataset / "0" / "autopilot" / "run.json"
+        run_file.parent.mkdir(parents=True)
+        run_file.write_text(
+            '{"meta_features": {"dataset_hash": "'
+            + dataset
+            + '-hash", "features": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], "task_type": "binary", "n_classes": 2}, '
+            '"memory_models": [{"model_family": "logistic_regression", "cv_score": 0.8, "best_parameters": {"C": 1.0}}]}',
+            encoding="utf-8",
+        )
+
+    rerun_path = benchmark_dir / "results_rerun.csv"
+    rerun_rows = [
+        {"dataset": dataset, "seed": 0, "method": "autopilot",
+         "status": "completed", "test_auc": 0.8, "cv_auc": 0.75,
+         "metric": "roc_auc", "selected_model": "logistic",
+         "seconds": 1, "planner_duplicate_rate": "",
+         "warm_memory_datasets": "", "warm_start_used": "", "error": ""}
+        for dataset in ("credit-approval", "diabetes", "ilpd")
+    ]
+    pd.DataFrame(rerun_rows).to_csv(rerun_path, index=False)
+
+    heldout_file = benchmark_dir / "runs" / "credit-g" / "0" / "autopilot" / "run.json"
+    heldout_file.parent.mkdir(parents=True)
+    heldout_file.write_text(
+        '{"meta_features": {"dataset_hash": "credit-g-hash", "features": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0], "task_type": "binary", "n_classes": 2}, '
+        '"memory_models": [{"model_family": "logistic_regression", "cv_score": 0.9, "best_parameters": {"C": 1.0}}]}',
+        encoding="utf-8",
+    )
+
+    memory_path, memory_datasets, memory_summary = run_benchmark_v2._prepare_leave_one_out_memory(
+        "credit-g",
+        [0],
+    )
+    assert memory_datasets == ["credit-approval", "diabetes", "ilpd"]
+    assert memory_summary["tuned_configs"] == 3
+    assert all(item["hash"] != "credit-g-hash" for item in saved)
+
+    (benchmark_dir / "runs" / "ilpd" / "0" / "autopilot" / "run.json").unlink()
+    (benchmark_dir / "runs" / "credit-g" / "0" / "autopilot" / "run.json").unlink()
+    try:
+        run_benchmark_v2._prepare_leave_one_out_memory("ilpd", [0])
+    except RuntimeError as error:
+        assert "Warm-start memory is missing" in str(error)
+    else:
+        raise AssertionError("Warm memory should refuse a dataset with no entries")
+
+    csv_path = tmp_path / "warm.csv"
+    pd.DataFrame(
+        [
+            {
+                "dataset": "credit-g",
+                "seed": 0,
+                "method": "autopilot_warm",
+                "test_auc": "",
+                "cv_auc": "",
+                "metric": "roc_auc",
+                "selected_model": "",
+                "seconds": 1,
+                "planner_duplicate_rate": "",
+                "warm_memory_datasets": "",
+                "warm_start_used": "",
+                "status": "failed",
+                "error": "old failure",
+            },
+            {
+                "dataset": "credit-g",
+                "seed": 1,
+                "method": "autopilot_warm",
+                "test_auc": 0.8,
+                "cv_auc": 0.75,
+                "metric": "roc_auc",
+                "selected_model": "catboost",
+                "seconds": 1,
+                "planner_duplicate_rate": "",
+                "warm_memory_datasets": '["credit-approval"]',
+                "warm_start_used": "true",
+                "status": "completed",
+                "error": "",
+            },
+        ]
+    ).to_csv(csv_path, index=False)
+    finished = run_benchmark_v2._read_finished(csv_path)
+    assert finished == {("credit-g", 1, "autopilot_warm")}
+
+
+def test_latest_completed_rows_drive_direct_ablations(
+    tmp_path: Path,
+    monkeypatch,
+):
+    results = tmp_path / "results.csv"
+    rows = []
+    for seed in (0, 1):
+        rows.extend([
+            {
+                "dataset": "credit-g",
+                "seed": seed,
+                "method": "autopilot",
+                "test_auc": 0.80,
+                "cv_auc": 0.75,
+                "metric": "roc_auc",
+                "selected_model": "plain",
+                "seconds": 100,
+                "planner_duplicate_rate": "",
+                "warm_memory_datasets": "",
+                "warm_start_used": "",
+                "status": "completed",
+                "error": "",
+            },
+            {
+                "dataset": "credit-g",
+                "seed": seed,
+                "method": "autopilot_warm",
+                "test_auc": 0.70,
+                "cv_auc": 0.70,
+                "metric": "roc_auc",
+                "selected_model": "warm-old",
+                "seconds": 200,
+                "planner_duplicate_rate": "",
+                "warm_memory_datasets": "",
+                "warm_start_used": "true",
+                "status": "completed",
+                "error": "",
+            },
+        ])
+    rows.extend([
+        {
+            "dataset": "credit-g",
+            "seed": 0,
+            "method": "autopilot_warm",
+            "test_auc": 0.85,
+            "cv_auc": 0.82,
+            "metric": "roc_auc",
+            "selected_model": "warm-latest",
+            "seconds": 80,
+            "planner_duplicate_rate": "",
+            "warm_memory_datasets": '["credit-approval"]',
+            "warm_start_used": "true",
+            "status": "completed",
+            "error": "",
+        },
+        {
+            "dataset": "credit-g",
+            "seed": 0,
+            "method": "autopilot_warm",
+            "test_auc": "",
+            "cv_auc": "",
+            "metric": "roc_auc",
+            "selected_model": "",
+            "seconds": 999,
+            "planner_duplicate_rate": "",
+            "warm_memory_datasets": "",
+            "warm_start_used": "",
+            "status": "failed",
+            "error": "failed retry",
+        },
+    ])
+    pd.DataFrame(rows).to_csv(results, index=False)
+
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    for name in ("agent_results.csv", "zoo_results.csv", "baselines.csv"):
+        pd.DataFrame(
+            columns=["dataset", "seed", "method", "test_auc"]
+        ).to_csv(stage_dir / name, index=False)
+    monkeypatch.setattr(
+        "scripts.analyze_benchmark_v2.FROZEN_DIR",
+        stage_dir,
+    )
+
+    output = tmp_path / "analysis"
+    analyze(results, output)
+
+    auc = pd.read_csv(output / "direct_auc_ablations.csv")
+    warm_auc = auc.loc[auc["variant"].eq("autopilot_warm")].iloc[0]
+    assert warm_auc["paired_runs"] == 2
+    assert warm_auc["auc_wins"] == 1
+    assert warm_auc["auc_losses"] == 1
+    assert abs(warm_auc["mean_auc_difference"] - (-0.025)) < 1e-12
+
+    timing = pd.read_csv(output / "direct_time_ablations.csv")
+    warm_time = timing.loc[timing["variant"].eq("autopilot_warm")].iloc[0]
+    assert warm_time["paired_runs"] == 2
+    assert warm_time["variant_median_seconds"] == 140.0
+    assert warm_time["baseline_median_seconds"] == 100.0
+    assert warm_time["faster_count"] == 1
+    assert warm_time["slower_count"] == 1
+
+    joined = pd.read_csv(output / "joined_results.csv")
+    warm_rows = joined.loc[
+        joined["method"].eq("autopilot_warm"),
+        ["dataset", "seed", "test_auc"],
+    ]
+    assert len(warm_rows) == 2
+    latest = warm_rows.loc[
+        warm_rows["seed"].eq(0),
+        "test_auc",
+    ].iloc[0]
+    assert latest == 0.85

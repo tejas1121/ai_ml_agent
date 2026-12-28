@@ -408,6 +408,47 @@ linear classifiers (`LogisticRegression`, `RidgeClassifier`, `SGDClassifier`,
 identically to every method. Static validation still checks only the model's
 original code and continues to reject imports outside the allowed-module list.
 
+## Phase 7 benchmark
+
+Phase 7 compares AutoPilot with the frozen Stage I results on the same eight
+binary OpenML-CC18 datasets, seeds, train/test splits, and 5-fold training CV.
+The benchmark runner never passes Stage I test rows to AutoPilot; it searches
+and fits only on `src.data.load_dataset()` training rows, then scores the final
+pipeline once on the held-out test rows. Binary model selection and CV use
+ROC-AUC.
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_benchmark_v2.py `
+  --max-trials 30 --time-budget 300 --per-run-timeout 900
+.\.venv\Scripts\python.exe scripts\analyze_benchmark_v2.py
+```
+
+Methods are `autopilot`, `autopilot_warm`, and `autopilot_planner`.
+`autopilot_warm` uses a leave-one-dataset-out copy of the memory database under
+`benchmarks/v2/memory/`; it does not read or modify the frozen Stage I memory
+database. Planner rows fail independently with a clear Ollama or timeout error
+and do not stop other runs. Use `--datasets`, `--seeds`, `--methods`,
+`--max-trials`, `--time-budget`, and `--per-run-timeout` to narrow or configure
+the run.
+
+The smoke run must use the ignored `benchmarks/v2/smoke/` folder and must not
+be committed:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_benchmark_v2.py `
+  --datasets credit-g --seeds 0 --methods autopilot `
+  --max-trials 1 --time-budget 300 --per-run-timeout 900 `
+  --results-file benchmarks/v2/smoke/results.csv
+.\.venv\Scripts\python.exe scripts\analyze_benchmark_v2.py `
+  --results-file benchmarks/v2/smoke/results.csv `
+  --output-dir benchmarks/v2/smoke/analysis
+```
+
+The runner writes a resumable `benchmarks/v2/results.csv` and
+`benchmarks/v2/manifest.json`. The analyzer writes joined rows, summary tables,
+Wilcoxon comparisons, charts, and `benchmarks/v2/summary.md`. It reads
+`results/` read-only and works with partial benchmark results.
+
 ## Frozen results and reproducibility
 
 ### Frozen record (2026-10-20)
