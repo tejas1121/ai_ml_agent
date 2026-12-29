@@ -161,9 +161,14 @@ def _load_config(config_path: str | Path | None = None) -> dict[str, Any]:
     if isinstance(selected_config["datasets"], list) and selected_config["datasets"]:
         first = selected_config["datasets"][0]
         if isinstance(first, dict):
-            selected_config["datasets"] = [
+            expanded_names = [
                 str(item["name"]) for item in selected_config["datasets"]
             ]
+            existing_names = [
+                str(item)
+                for item in selected_config.get("existing_datasets", [])
+            ]
+            selected_config["datasets"] = existing_names + expanded_names
     return selected_config
 
 
@@ -282,16 +287,39 @@ def _prepare_leave_one_out_memory(
                     rerun_pairs.add((row["dataset"], int(row["seed"])))
 
     eligible_datasets: list[str] = []
+    expanded_config = bool(
+        config_path is not None
+        and str(config_path).endswith("benchmark_cc18.yaml")
+    )
+    missing_run_details: list[str] = []
     for other_dataset in config["datasets"]:
         if other_dataset == dataset:
             continue
         run_dir = OUTPUT_DIR / "runs" / other_dataset
-        if any(
-            (other_dataset, int(run_file.parent.parent.name)) in rerun_pairs
-            for run_file in run_dir.glob("*/autopilot/run.json")
-            if run_file.parent.parent.name.isdigit()
-        ):
-            eligible_datasets.append(other_dataset)
+        if expanded_config:
+            complete = True
+            for seed in seeds:
+                run_file = run_dir / str(seed) / "autopilot" / "run.json"
+                if not run_file.is_file():
+                    complete = False
+                    missing_run_details.append(
+                        f"{other_dataset}/seed={seed}"
+                    )
+            if complete:
+                eligible_datasets.append(other_dataset)
+        else:
+            if any(
+                (other_dataset, int(run_file.parent.parent.name)) in rerun_pairs
+                for run_file in run_dir.glob("*/autopilot/run.json")
+                if run_file.parent.parent.name.isdigit()
+            ):
+                eligible_datasets.append(other_dataset)
+
+    if expanded_config and missing_run_details:
+        raise RuntimeError(
+            "Pass 2 refuses to start: missing saved autopilot run details for "
+            + ", ".join(missing_run_details)
+        )
 
     k_limit = 2 if method == "autopilot_warm_k2" else (
         4 if method == "autopilot_warm_k4" else None
@@ -307,6 +335,7 @@ def _prepare_leave_one_out_memory(
     memory_datasets: list[str] = []
     entry_count = 0
     tuned_config_count = 0
+    missing_tuned_configs: list[str] = []
     for other_dataset in eligible_datasets:
         run_dir = OUTPUT_DIR / "runs" / other_dataset
         if not run_dir.is_dir():
@@ -317,7 +346,7 @@ def _prepare_leave_one_out_memory(
                 seed = int(seed_text)
             except (TypeError, ValueError):
                 continue
-            if (other_dataset, seed) not in rerun_pairs:
+            if not expanded_config and (other_dataset, seed) not in rerun_pairs:
                 continue
             try:
                 details = json.loads(run_file.read_text(encoding="utf-8"))
@@ -335,6 +364,9 @@ def _prepare_leave_one_out_memory(
                 and bool(model["best_parameters"])
             ]
             if not tuned_models:
+                missing_tuned_configs.append(
+                    f"{other_dataset}/seed={seed}"
+                )
                 continue
             autopilot_meta.save_autopilot_run(
                 metadata,
@@ -355,7 +387,11 @@ def _prepare_leave_one_out_memory(
         f"entries={entry_count} tuned configs={tuned_config_count}",
         flush=True,
     )
-    required_datasets = k_limit if k_limit is not None else 3
+    required_datasets = (
+        len(config["datasets"]) - 1
+        if expanded_config
+        else (k_limit if k_limit is not None else 3)
+    )
     if len(memory_datasets) < required_datasets:
         raise RuntimeError(
             f"Warm-start memory is missing for fewer than {required_datasets} other datasets "
@@ -366,6 +402,11 @@ def _prepare_leave_one_out_memory(
     if dataset in memory_datasets:
         raise RuntimeError(
             f"Warm-start memory leaked held-out dataset {dataset!r}"
+        )
+    if expanded_config and missing_tuned_configs:
+        raise RuntimeError(
+            "Pass 2 refuses to start: missing tuned configs in "
+            + ", ".join(missing_tuned_configs)
         )
     if tuned_config_count == 0:
         raise RuntimeError(

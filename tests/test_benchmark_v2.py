@@ -28,6 +28,66 @@ def test_expanded_config_loads_names_and_stage_one_defaults(tmp_path: Path):
     assert config["cv_folds"] == 5
 
 
+def test_expanded_warm_refuses_missing_other_run_details(tmp_path: Path, monkeypatch):
+    benchmark_dir = tmp_path / "benchmarks" / "v2"
+    benchmark_dir.mkdir(parents=True)
+    monkeypatch.setattr(run_benchmark_v2, "OUTPUT_DIR", benchmark_dir)
+    config_path = tmp_path / "benchmark_cc18.yaml"
+    config_path.write_text(
+        "existing_datasets:\n"
+        "- original-a\n"
+        "- original-b\n"
+        "datasets:\n"
+        "- task_id: 1\n"
+        "  dataset_id: 2\n"
+        "  name: new-a\n"
+        "- task_id: 3\n"
+        "  dataset_id: 4\n"
+        "  name: new-b\n",
+        encoding="utf-8",
+    )
+
+    for dataset in ("original-a", "original-b"):
+        for seed in (0, 1, 2):
+            run_file = (
+                benchmark_dir
+                / "runs"
+                / dataset
+                / str(seed)
+                / "autopilot"
+                / "run.json"
+            )
+            run_file.parent.mkdir(parents=True)
+            run_file.write_text(
+                json.dumps({
+                    "meta_features": {
+                        "dataset_hash": f"{dataset}-{seed}",
+                        "features": [1.0] * 8,
+                        "task_type": "binary",
+                        "n_classes": 2,
+                    },
+                    "memory_models": [{
+                        "model_family": "logistic",
+                        "cv_score": 0.8,
+                        "best_parameters": {"C": 1.0},
+                    }],
+                }),
+                encoding="utf-8",
+            )
+
+    try:
+        run_benchmark_v2._prepare_leave_one_out_memory(
+            "new-a",
+            [0, 1, 2],
+            "autopilot_warm",
+            config_path,
+        )
+    except RuntimeError as error:
+        assert "missing saved autopilot run details" in str(error)
+    else:
+        raise AssertionError("Pass 2 should refuse missing new-dataset run details")
+
+
 def test_runner_resume_skips_only_completed_rows(tmp_path: Path):
     csv_path = tmp_path / "results.csv"
     run_benchmark_v2.RESULT_COLUMNS
