@@ -50,6 +50,7 @@ RESULT_COLUMNS = (
     "planner_duplicate_rate",
     "warm_memory_datasets",
     "warm_start_used",
+    "warm_memory_skipped",
     "tuning_stop_reason",
     "status",
     "error",
@@ -107,6 +108,7 @@ def _upgrade_results_header(csv_path: Path) -> bool:
                 upgraded = dict(row)
                 upgraded["warm_memory_datasets"] = ""
                 upgraded["warm_start_used"] = ""
+                upgraded["warm_memory_skipped"] = ""
                 upgraded["tuning_stop_reason"] = ""
                 writer.writerow(upgraded)
         return True
@@ -116,6 +118,7 @@ def _upgrade_results_header(csv_path: Path) -> bool:
             writer.writeheader()
             for row in rows:
                 upgraded = dict(row)
+                upgraded["warm_memory_skipped"] = ""
                 upgraded["tuning_stop_reason"] = ""
                 writer.writerow(upgraded)
         return True
@@ -269,7 +272,7 @@ def _prepare_leave_one_out_memory(
     seeds: list[int],
     method: str = "autopilot_warm",
     config_path: str | Path | None = None,
-) -> tuple[Path, list[str], dict[str, int]]:
+) -> tuple[Path, list[str], dict[str, int], list[str]]:
     memory_dir = OUTPUT_DIR / "memory" / dataset
     memory_dir.mkdir(parents=True, exist_ok=True)
     memory_path = memory_dir / "memory.db"
@@ -335,7 +338,7 @@ def _prepare_leave_one_out_memory(
     memory_datasets: list[str] = []
     entry_count = 0
     tuned_config_count = 0
-    missing_tuned_configs: list[str] = []
+    skipped_entries: list[str] = []
     for other_dataset in eligible_datasets:
         run_dir = OUTPUT_DIR / "runs" / other_dataset
         if not run_dir.is_dir():
@@ -364,8 +367,33 @@ def _prepare_leave_one_out_memory(
                 and bool(model["best_parameters"])
             ]
             if not tuned_models:
-                missing_tuned_configs.append(
-                    f"{other_dataset}/seed={seed}"
+                tuning = details.get("tuning")
+                tuning = tuning if isinstance(tuning, list) else []
+                reasons: list[str] = []
+                if not tuning:
+                    reasons.append("tuning list empty")
+                else:
+                    stops = {
+                        str(item.get("stopped_by"))
+                        for item in tuning
+                        if isinstance(item, dict)
+                    }
+                    improved = [
+                        bool(item.get("improved"))
+                        for item in tuning
+                        if isinstance(item, dict)
+                    ]
+                    if "trial limit" in stops:
+                        reasons.append("trial limit")
+                    if "time budget" in stops:
+                        reasons.append("time budget")
+                    if improved and not any(improved):
+                        reasons.append("no tuning improved")
+                if not reasons:
+                    reasons.append("no tuned non-empty configs")
+                skipped_entries.append(
+                    f"skipped: {other_dataset} seed {seed} "
+                    f"(no tuned configs: {'; '.join(reasons)})"
                 )
                 continue
             autopilot_meta.save_autopilot_run(
@@ -387,8 +415,10 @@ def _prepare_leave_one_out_memory(
         f"entries={entry_count} tuned configs={tuned_config_count}",
         flush=True,
     )
+    for skipped in skipped_entries:
+        print(f"[memory] {skipped}", flush=True)
     required_datasets = (
-        len(config["datasets"]) - 1
+        1
         if expanded_config
         else (k_limit if k_limit is not None else 3)
     )
@@ -403,17 +433,12 @@ def _prepare_leave_one_out_memory(
         raise RuntimeError(
             f"Warm-start memory leaked held-out dataset {dataset!r}"
         )
-    if expanded_config and missing_tuned_configs:
-        raise RuntimeError(
-            "Pass 2 refuses to start: missing tuned configs in "
-            + ", ".join(missing_tuned_configs)
-        )
     if tuned_config_count == 0:
         raise RuntimeError(
             "Warm-start memory has no tuned non-empty configs; "
             "marking this row error instead of running."
         )
-    return memory_path, memory_datasets, summary
+    return memory_path, memory_datasets, summary, skipped_entries
 
 
 def _check_ollama(config: dict[str, Any]) -> None:
@@ -435,6 +460,7 @@ def _run_worker(
     time_budget: float | None,
     seeds: list[int],
     config_path: str | Path | None = None,
+    run_details_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     config = _load_config(config_path) if config_path is not None else _load_config()
     result: dict[str, Any] = {
@@ -449,6 +475,7 @@ def _run_worker(
         "planner_duplicate_rate": "",
         "warm_memory_datasets": "",
         "warm_start_used": "",
+        "warm_memory_skipped": "",
         "status": "failed",
         "error": "",
     }
@@ -482,8 +509,9 @@ def _run_worker(
             "autopilot_warm_k4",
         }
         warm_memory_datasets: list[str] = []
+        warm_memory_skipped: list[str] = []
         if warm_start:
-            warm_db, warm_memory_datasets, _ = _prepare_leave_one_out_memory(
+            warm_db, warm_memory_datasets, _, warm_memory_skipped = _prepare_leave_one_out_memory(
                 dataset,
                 seeds,
                 method,
@@ -557,13 +585,14 @@ def _run_worker(
                 )
             ).lower()
 
-        run_dir = (
-            OUTPUT_DIR
-            / "runs"
-            / dataset
-            / str(seed)
-            / method
+        details_root = (
+            Path(run_details_dir)
+            if run_details_dir is not None
+            else OUTPUT_DIR / "runs"
         )
+        if not details_root.is_absolute():
+            details_root = PROJECT_ROOT / details_root
+        run_dir = details_root / dataset / str(seed) / method
         run_dir.mkdir(parents=True, exist_ok=True)
         run_details = {
             "dataset": dataset,
@@ -588,6 +617,7 @@ def _run_worker(
             ],
             "warm_start": {
                 "memory_datasets": warm_memory_datasets,
+                "memory_skipped": warm_memory_skipped,
                 "used": warm_start_used,
                 "context": search.warm_start_context,
                 "suggestions": search.warm_start_suggestions,
@@ -611,6 +641,7 @@ def _run_worker(
             planner_duplicate_rate=planner_duplicate_rate,
             warm_memory_datasets=json.dumps(warm_memory_datasets),
             warm_start_used=warm_start_used,
+            warm_memory_skipped=json.dumps(warm_memory_skipped),
             tuning_stop_reason=tuning_stop_reason,
             status="completed",
         )
@@ -629,6 +660,7 @@ def _run_subprocess(
     seeds: list[int],
     per_run_timeout: float,
     config_path: str | Path | None = None,
+    run_details_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     command = [
         sys.executable,
@@ -647,6 +679,8 @@ def _run_subprocess(
         command.extend(["--time-budget", str(time_budget)])
     if config_path is not None:
         command.extend(["--config", str(config_path)])
+    if run_details_dir is not None:
+        command.extend(["--run-details-dir", str(run_details_dir)])
     command.extend(["--worker-seeds", *(str(value) for value in seeds)])
     try:
         completed = subprocess.run(
@@ -678,6 +712,7 @@ def _run_subprocess(
         "planner_duplicate_rate": "",
         "warm_memory_datasets": "",
         "warm_start_used": "",
+        "warm_memory_skipped": "",
         "tuning_stop_reason": "",
         "status": "error",
         "error": str(error),
@@ -690,6 +725,10 @@ def main(argv: list[str] | None = None) -> int:
         "--config",
         default="configs/config.yaml",
         help="Benchmark config YAML (default configs/config.yaml)",
+    )
+    parser.add_argument(
+        "--run-details-dir",
+        help="Override run.json output directory",
     )
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--worker-dataset")
@@ -731,6 +770,7 @@ def main(argv: list[str] | None = None) -> int:
             budget,
             arguments.worker_seeds or [arguments.worker_seed],
             arguments.config,
+            arguments.run_details_dir,
         )
         print(json.dumps(result))
         return 0
@@ -747,6 +787,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     if not csv_path.is_absolute():
         csv_path = PROJECT_ROOT / csv_path
+
+    run_details_dir = arguments.run_details_dir
+    if (
+        run_details_dir is None
+        and csv_path.resolve().is_relative_to(
+            (OUTPUT_DIR / "smoke").resolve()
+        )
+    ):
+        run_details_dir = OUTPUT_DIR / "smoke" / "runs"
 
     if arguments.rerun_completed:
         if not arguments.results_file:
@@ -790,6 +839,7 @@ def main(argv: list[str] | None = None) -> int:
             seeds,
             arguments.per_run_timeout,
             arguments.config,
+            run_details_dir,
         )
         _append_result(csv_path, result)
         print(

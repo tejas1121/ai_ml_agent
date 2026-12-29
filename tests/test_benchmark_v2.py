@@ -28,6 +28,111 @@ def test_expanded_config_loads_names_and_stage_one_defaults(tmp_path: Path):
     assert config["cv_folds"] == 5
 
 
+def test_legitimate_no_tuned_configs_are_skipped(tmp_path: Path, monkeypatch):
+    benchmark_dir = tmp_path / "benchmarks" / "v2"
+    benchmark_dir.mkdir(parents=True)
+    monkeypatch.setattr(run_benchmark_v2, "OUTPUT_DIR", benchmark_dir)
+    config_path = tmp_path / "benchmark_cc18.yaml"
+    config_path.write_text(
+        "existing_datasets:\n"
+        "- heldout\n"
+        "- d1\n"
+        "datasets:\n"
+        "- task_id: 1\n"
+        "  dataset_id: 2\n"
+        "  name: d2\n",
+        encoding="utf-8",
+    )
+
+    for dataset in ("d1", "d2"):
+        for seed in (0,):
+            tuning = []
+            memory_models = []
+            if dataset == "d1":
+                tuning = [{
+                    "model": "logistic",
+                    "stopped_by": "trial limit",
+                    "improved": False,
+                    "best_parameters": {},
+                }]
+            else:
+                memory_models = [{
+                    "model_family": "logistic",
+                    "cv_score": 0.9,
+                    "best_parameters": {"C": 1.0},
+                }]
+            run_file = (
+                benchmark_dir / "runs" / dataset / "0"
+                / "autopilot" / "run.json"
+            )
+            run_file.parent.mkdir(parents=True)
+            run_file.write_text(
+                json.dumps({
+                    "meta_features": {
+                        "dataset_hash": dataset,
+                        "features": [1.0] * 8,
+                        "task_type": "binary",
+                        "n_classes": 2,
+                    },
+                    "memory_models": memory_models,
+                    "tuning": tuning,
+                }),
+                encoding="utf-8",
+            )
+
+    _, memory_datasets, _, skipped = run_benchmark_v2._prepare_leave_one_out_memory(
+        "heldout",
+        [0],
+        "autopilot_warm",
+        config_path,
+    )
+
+    assert "d1" not in memory_datasets
+    assert "d2" in memory_datasets
+    assert len(skipped) == 1
+    assert "d1 seed 0" in skipped[0]
+    assert "trial limit" in skipped[0]
+    assert "no tuning improved" in skipped[0]
+
+
+def test_smoke_results_isolate_run_details(monkeypatch, tmp_path: Path):
+    captured = {}
+
+    class Completed:
+        stdout = json.dumps({
+            "dataset": "tiny",
+            "seed": 0,
+            "method": "autopilot",
+            "status": "completed",
+        })
+        stderr = ""
+        returncode = 0
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        return Completed()
+
+    monkeypatch.setattr(run_benchmark_v2.subprocess, "run", fake_run)
+
+    run_benchmark_v2._run_subprocess(
+        "tiny",
+        0,
+        "autopilot",
+        1,
+        900,
+        [0],
+        1800,
+        "configs/benchmark_cc18.yaml",
+        tmp_path / "benchmarks" / "v2" / "smoke" / "runs",
+    )
+
+    assert "--run-details-dir" in captured["command"]
+    index = captured["command"].index("--run-details-dir")
+    assert captured["command"][index + 1].replace("\\", "/").endswith(
+        "benchmarks/v2/smoke/runs"
+    )
+
+
 def test_expanded_warm_refuses_missing_other_run_details(tmp_path: Path, monkeypatch):
     benchmark_dir = tmp_path / "benchmarks" / "v2"
     benchmark_dir.mkdir(parents=True)
@@ -649,12 +754,12 @@ def test_k_limit_and_shuffle_are_seeded_and_leave_one_out(
             encoding="utf-8",
         )
 
-    _, k2_datasets, _ = run_benchmark_v2._prepare_leave_one_out_memory(
+    _, k2_datasets, _, _ = run_benchmark_v2._prepare_leave_one_out_memory(
         "heldout",
         [0],
         "autopilot_warm_k2",
     )
-    _, k4_datasets, _ = run_benchmark_v2._prepare_leave_one_out_memory(
+    _, k4_datasets, _, _ = run_benchmark_v2._prepare_leave_one_out_memory(
         "heldout",
         [0],
         "autopilot_warm_k4",
@@ -791,7 +896,7 @@ def test_leave_one_out_memory_excludes_heldout_and_failed_warm_is_retried(
         encoding="utf-8",
     )
 
-    memory_path, memory_datasets, memory_summary = run_benchmark_v2._prepare_leave_one_out_memory(
+    memory_path, memory_datasets, memory_summary, _ = run_benchmark_v2._prepare_leave_one_out_memory(
         "credit-g",
         [0],
     )
