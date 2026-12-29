@@ -50,6 +50,7 @@ RESULT_COLUMNS = (
     "planner_duplicate_rate",
     "warm_memory_datasets",
     "warm_start_used",
+    "tuning_stop_reason",
     "status",
     "error",
 )
@@ -63,6 +64,21 @@ OLD_RESULT_COLUMNS = (
     "selected_model",
     "seconds",
     "planner_duplicate_rate",
+    "status",
+    "error",
+)
+PHASE7_UPGRADED_RESULT_COLUMNS = (
+    "dataset",
+    "seed",
+    "method",
+    "test_auc",
+    "cv_auc",
+    "metric",
+    "selected_model",
+    "seconds",
+    "planner_duplicate_rate",
+    "warm_memory_datasets",
+    "warm_start_used",
     "status",
     "error",
 )
@@ -91,6 +107,16 @@ def _upgrade_results_header(csv_path: Path) -> bool:
                 upgraded = dict(row)
                 upgraded["warm_memory_datasets"] = ""
                 upgraded["warm_start_used"] = ""
+                upgraded["tuning_stop_reason"] = ""
+                writer.writerow(upgraded)
+        return True
+    if fieldnames == list(PHASE7_UPGRADED_RESULT_COLUMNS):
+        with csv_path.open("w", newline="", encoding="utf-8") as result_file:
+            writer = csv.DictWriter(result_file, fieldnames=RESULT_COLUMNS)
+            writer.writeheader()
+            for row in rows:
+                upgraded = dict(row)
+                upgraded["tuning_stop_reason"] = ""
                 writer.writerow(upgraded)
         return True
     if fieldnames != list(RESULT_COLUMNS):
@@ -100,11 +126,45 @@ def _upgrade_results_header(csv_path: Path) -> bool:
     return False
 
 
-def _load_config() -> dict[str, Any]:
-    with (PROJECT_ROOT / "configs" / "config.yaml").open(
+def _load_config(config_path: str | Path | None = None) -> dict[str, Any]:
+    selected = (
+        Path(config_path)
+        if config_path is not None
+        else PROJECT_ROOT / "configs" / "config.yaml"
+    )
+    if not selected.is_absolute():
+        selected = PROJECT_ROOT / selected
+    with selected.open(
         encoding="utf-8"
     ) as config_file:
-        return yaml.safe_load(config_file)
+        selected_config = yaml.safe_load(config_file)
+
+    if "llm" not in selected_config:
+        with (PROJECT_ROOT / "configs" / "config.yaml").open(
+            encoding="utf-8"
+        ) as base_file:
+            base_config = yaml.safe_load(base_file)
+        selected_config = {
+            **base_config,
+            **selected_config,
+        }
+    if "datasets" not in selected_config:
+        raise ValueError(
+            f"Config {selected} must contain a 'datasets' list"
+        )
+    if "seeds" not in selected_config:
+        selected_config["seeds"] = [0, 1, 2]
+    if "test_size" not in selected_config:
+        selected_config["test_size"] = 0.2
+    if "cv_folds" not in selected_config:
+        selected_config["cv_folds"] = 5
+    if isinstance(selected_config["datasets"], list) and selected_config["datasets"]:
+        first = selected_config["datasets"][0]
+        if isinstance(first, dict):
+            selected_config["datasets"] = [
+                str(item["name"]) for item in selected_config["datasets"]
+            ]
+    return selected_config
 
 
 def _read_finished(csv_path: Path) -> set[tuple[str, int, str]]:
@@ -203,6 +263,7 @@ def _prepare_leave_one_out_memory(
     dataset: str,
     seeds: list[int],
     method: str = "autopilot_warm",
+    config_path: str | Path | None = None,
 ) -> tuple[Path, list[str], dict[str, int]]:
     memory_dir = OUTPUT_DIR / "memory" / dataset
     memory_dir.mkdir(parents=True, exist_ok=True)
@@ -210,7 +271,7 @@ def _prepare_leave_one_out_memory(
     if memory_path.exists():
         memory_path.unlink()
 
-    config = _load_config()
+    config = _load_config(config_path) if config_path is not None else _load_config()
     rerun_path = OUTPUT_DIR / "results_rerun.csv"
     rerun_pairs: set[tuple[str, int]] = set()
     if rerun_path.is_file():
@@ -332,8 +393,9 @@ def _run_worker(
     max_trials: int,
     time_budget: float | None,
     seeds: list[int],
+    config_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    config = _load_config()
+    config = _load_config(config_path) if config_path is not None else _load_config()
     result: dict[str, Any] = {
         "dataset": dataset,
         "seed": seed,
@@ -384,6 +446,7 @@ def _run_worker(
                 dataset,
                 seeds,
                 method,
+                config_path,
             )
 
         if method == "autopilot_warm_k2":
@@ -423,6 +486,15 @@ def _run_worker(
         test_auc, _ = score_on_test(pipeline, test, search)
 
         cv_auc = float(search.chosen_cv.mean)
+        tuning_stop_reasons = sorted({
+            str(tuning.stopped_by)
+            for tuning in getattr(search, "tuning", [])
+        })
+        tuning_stop_reason = (
+            "+".join(tuning_stop_reasons)
+            if tuning_stop_reasons
+            else "no_tuning"
+        )
         if len(search.chosen) == 1:
             selected_model = search.chosen[0].name
         else:
@@ -460,6 +532,7 @@ def _run_worker(
             "cv_auc": cv_auc,
             "test_auc": float(test_auc),
             "selected_model": selected_model,
+            "tuning_stop_reason": tuning_stop_reason,
             "meta_features": search.meta_features,
             "memory_models": search.memory_models,
             "tuning": [
@@ -470,7 +543,7 @@ def _run_worker(
                     "best_parameters": tuning.best_parameters,
                     "trial_history": tuning.trial_history,
                 }
-                for tuning in search.tuning
+                for tuning in getattr(search, "tuning", [])
             ],
             "warm_start": {
                 "memory_datasets": warm_memory_datasets,
@@ -497,6 +570,7 @@ def _run_worker(
             planner_duplicate_rate=planner_duplicate_rate,
             warm_memory_datasets=json.dumps(warm_memory_datasets),
             warm_start_used=warm_start_used,
+            tuning_stop_reason=tuning_stop_reason,
             status="completed",
         )
     except Exception as error:
@@ -513,6 +587,7 @@ def _run_subprocess(
     time_budget: float | None,
     seeds: list[int],
     per_run_timeout: float,
+    config_path: str | Path | None = None,
 ) -> dict[str, Any]:
     command = [
         sys.executable,
@@ -529,6 +604,8 @@ def _run_subprocess(
     ]
     if time_budget is not None:
         command.extend(["--time-budget", str(time_budget)])
+    if config_path is not None:
+        command.extend(["--config", str(config_path)])
     command.extend(["--worker-seeds", *(str(value) for value in seeds)])
     try:
         completed = subprocess.run(
@@ -560,6 +637,7 @@ def _run_subprocess(
         "planner_duplicate_rate": "",
         "warm_memory_datasets": "",
         "warm_start_used": "",
+        "tuning_stop_reason": "",
         "status": "error",
         "error": str(error),
     }
@@ -567,6 +645,11 @@ def _run_subprocess(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--config",
+        default="configs/config.yaml",
+        help="Benchmark config YAML (default configs/config.yaml)",
+    )
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--worker-dataset")
     parser.add_argument("--worker-seed", type=int)
@@ -606,11 +689,12 @@ def main(argv: list[str] | None = None) -> int:
             arguments.max_trials,
             budget,
             arguments.worker_seeds or [arguments.worker_seed],
+            arguments.config,
         )
         print(json.dumps(result))
         return 0
 
-    config = _load_config()
+    config = _load_config(arguments.config)
     datasets = arguments.datasets or config["datasets"]
     seeds = arguments.seeds or config["seeds"]
     methods = arguments.methods or list(METHODS)
@@ -664,6 +748,7 @@ def main(argv: list[str] | None = None) -> int:
             budget,
             seeds,
             arguments.per_run_timeout,
+            arguments.config,
         )
         _append_result(csv_path, result)
         print(

@@ -9,6 +9,25 @@ from scripts import run_benchmark_v2
 from scripts.analyze_benchmark_v2 import analyze
 
 
+def test_expanded_config_loads_names_and_stage_one_defaults(tmp_path: Path):
+    config_path = tmp_path / "benchmark_cc18.yaml"
+    config_path.write_text(
+        "openml_suite_id: 99\n"
+        "datasets:\n"
+        "- task_id: 1\n"
+        "  dataset_id: 2\n"
+        "  name: fake-dataset\n",
+        encoding="utf-8",
+    )
+
+    config = run_benchmark_v2._load_config(config_path)
+
+    assert config["datasets"] == ["fake-dataset"]
+    assert config["seeds"] == [0, 1, 2]
+    assert config["test_size"] == 0.2
+    assert config["cv_folds"] == 5
+
+
 def test_runner_resume_skips_only_completed_rows(tmp_path: Path):
     csv_path = tmp_path / "results.csv"
     run_benchmark_v2.RESULT_COLUMNS
@@ -95,6 +114,20 @@ def test_planner_run_json_saves_full_planner_details(
         }]
         warm_start_context = {"retrieved_datasets": [], "status": "disabled"}
         warm_start_suggestions = []
+        tuning = [
+            type(
+                "Tuning",
+                (),
+                {
+                    "model": "logistic",
+                    "trials": 20,
+                    "improved": True,
+                    "best_parameters": {"C": 1.0},
+                    "trial_history": [],
+                    "stopped_by": "trial limit",
+                },
+            )()
+        ]
         tuning = []
         planner_details = {
             "enabled": True,
