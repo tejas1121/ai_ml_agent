@@ -50,3 +50,33 @@ def test_diagnosis_flags_better_proposal_not_selected(tmp_path: Path):
     assert rows[0]["proposal_better_than_start"] is True
     assert rows[0]["bug_better_not_selected"] is True
     assert bugs
+
+
+def test_diagnosis_does_not_flag_below_acceptance_margin(tmp_path: Path):
+    run_file = tmp_path / "runs" / "diabetes" / "0" / "autopilot_planner" / "run.json"
+    run_file.parent.mkdir(parents=True)
+    run_file.write_text(
+        json.dumps({
+            "dataset": "diabetes",
+            "seed": 0,
+            "selected_model": "logistic",
+            "planner": {
+                "starting_cv_score": 0.833554817,
+                "improvement_margin": 0.002,
+                "attempts": [{
+                    "action": {"family": "catboost"},
+                    "cv_score": 0.835199335,
+                    "accepted": False,
+                    "status": "rejected",
+                }],
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    rows, bugs = diagnose_runs(tmp_path)
+
+    assert rows[0]["proposal_better_than_start"] is False
+    assert rows[0]["acceptance_margin"] == 0.002
+    assert rows[0]["bug_better_not_selected"] is False
+    assert bugs == []

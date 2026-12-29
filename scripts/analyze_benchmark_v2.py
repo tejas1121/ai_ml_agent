@@ -376,6 +376,16 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
     output_dir.mkdir(parents=True, exist_ok=True)
     new = _completed(results_path)
     benchmark_dir = PROJECT_ROOT / "benchmarks" / "v2"
+    extra_frames: list[pd.DataFrame] = []
+    if output_dir.resolve() == benchmark_dir.resolve():
+        cc18_path = benchmark_dir / "results_cc18.csv"
+        cc18 = _completed(cc18_path)
+        if not cc18.empty:
+            cc18 = cc18.copy()
+            cc18["test_auc"] = pd.to_numeric(cc18["test_auc"], errors="coerce")
+            if "seconds" in cc18.columns:
+                cc18["seconds"] = pd.to_numeric(cc18["seconds"], errors="coerce")
+            extra_frames.append(cc18)
     if output_dir.resolve() == benchmark_dir.resolve():
         ablation_path = benchmark_dir / "results_ablation.csv"
     else:
@@ -391,10 +401,19 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
                 ablation["seconds"], errors="coerce"
             )
         benchmark_rows = pd.concat(
-            [new, ablation],
+            [new, ablation, *extra_frames],
             ignore_index=True,
         )
         benchmark_rows = benchmark_rows.drop_duplicates(
+            subset=["dataset", "seed", "method"],
+            keep="last",
+        )
+        new = benchmark_rows
+    elif extra_frames:
+        benchmark_rows = pd.concat(
+            [new, *extra_frames],
+            ignore_index=True,
+        ).drop_duplicates(
             subset=["dataset", "seed", "method"],
             keep="last",
         )
@@ -614,6 +633,88 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
     ablation_time.to_csv(output_dir / "direct_time_ablations.csv", index=False)
     ablation_per_dataset.to_csv(
         output_dir / "per_dataset_time.csv",
+        index=False,
+    )
+
+    memory_size_auc = pd.DataFrame()
+    memory_size_time = pd.DataFrame()
+    if output_dir.resolve() == benchmark_dir.resolve():
+        ablation_raw = _completed(
+            benchmark_dir / "results_ablation.csv"
+        )
+        cc18_raw = _completed(
+            benchmark_dir / "results_cc18.csv"
+        )
+        original_names = set(
+            _load_configured_original_names()
+        ) if False else {
+            "credit-g",
+            "credit-approval",
+            "diabetes",
+            "blood-transfusion-service-center",
+            "ilpd",
+            "wdbc",
+            "kc1",
+            "phoneme",
+        }
+        if not ablation_raw.empty and not cc18_raw.empty:
+            seven = ablation_raw.loc[
+                ablation_raw["method"].eq("autopilot_warm")
+                & ablation_raw["dataset"].isin(original_names),
+                ["dataset", "seed", "test_auc", "seconds"],
+            ].rename(columns={
+                "test_auc": "variant_auc",
+                "seconds": "variant_seconds",
+            })
+            twenty_six = cc18_raw.loc[
+                cc18_raw["method"].eq("autopilot_warm")
+                & cc18_raw["dataset"].isin(original_names),
+                ["dataset", "seed", "test_auc", "seconds"],
+            ].rename(columns={
+                "test_auc": "variant_auc",
+                "seconds": "variant_seconds",
+            })
+            paired = seven.merge(
+                twenty_six,
+                on=["dataset", "seed"],
+                suffixes=("_seven", "_twenty_six"),
+                how="inner",
+            )
+            if not paired.empty:
+                auc_diff = (
+                    paired["variant_auc_twenty_six"]
+                    - paired["variant_auc_seven"]
+                )
+                time_diff = (
+                    paired["variant_seconds_twenty_six"]
+                    - paired["variant_seconds_seven"]
+                )
+                memory_size_auc = pd.DataFrame([{
+                    "paired_runs": len(paired),
+                    "mean_auc_difference": float(auc_diff.mean()),
+                    "auc_wins": int((auc_diff > 1e-12).sum()),
+                    "auc_ties": int((auc_diff.abs() <= 1e-12).sum()),
+                    "auc_losses": int((auc_diff < -1e-12).sum()),
+                    "auc_wilcoxon_p": _wilcoxon_p(
+                        paired["variant_auc_twenty_six"],
+                        paired["variant_auc_seven"],
+                    ),
+                }])
+                memory_size_time = pd.DataFrame([{
+                    "paired_runs": len(paired),
+                    "mean_time_difference": float(time_diff.mean()),
+                    "median_time_difference": float(time_diff.median()),
+                    "time_wilcoxon_p": _wilcoxon_p(
+                        paired["variant_seconds_twenty_six"],
+                        paired["variant_seconds_seven"],
+                    ),
+                }])
+    memory_size_auc.to_csv(
+        output_dir / "memory_size_auc.csv",
+        index=False,
+    )
+    memory_size_time.to_csv(
+        output_dir / "memory_size_time.csv",
         index=False,
     )
 
@@ -916,6 +1017,12 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
             "### Per-dataset differences",
             "",
             _markdown_table(ablation_per_dataset),
+            "",
+            "## 7-dataset vs 26-dataset warm memory (original 8)",
+            "",
+            _markdown_table(memory_size_auc),
+            "",
+            _markdown_table(memory_size_time),
             "",
             "## Anytime curves",
             "",

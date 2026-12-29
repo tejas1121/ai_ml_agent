@@ -62,6 +62,12 @@ def diagnose_runs(root: Path) -> tuple[list[dict[str, object]], list[str]]:
                 starting_cv = details[key]
                 break
 
+        margin = (
+            float(planner.get("improvement_margin", 0.002))
+            if isinstance(planner, dict)
+            else 0.002
+        )
+
         proposed_cv_scores: list[float] = []
         selected_attempt: Any = None
         final_selected = details.get("selected_model", "")
@@ -76,7 +82,7 @@ def diagnose_runs(root: Path) -> tuple[list[dict[str, object]], list[str]]:
 
         beat_start = (
             any(
-                score > float(starting_cv) + 1e-12
+                score > float(starting_cv) + margin
                 for score in proposed_cv_scores
             )
             if starting_cv is not None
@@ -103,6 +109,12 @@ def diagnose_runs(root: Path) -> tuple[list[dict[str, object]], list[str]]:
                 max(proposed_cv_scores) if proposed_cv_scores else ""
             ),
             "proposal_better_than_start": beat_start,
+            "acceptance_margin": margin,
+            "required_cv": (
+                float(starting_cv) + margin
+                if starting_cv is not None
+                else ""
+            ),
             "selected_model": selected,
             "bug_better_not_selected": bug,
             "reason": (
@@ -140,6 +152,8 @@ def main(argv: list[str] | None = None) -> int:
         "starting_cv",
         "best_proposal_cv",
         "proposal_better_than_start",
+        "acceptance_margin",
+        "required_cv",
         "selected_model",
         "bug_better_not_selected",
         "reason",
