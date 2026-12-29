@@ -1,0 +1,205 @@
+openml_suite_id: 99
+constraints:
+  task_type: binary classification
+  max_rows: 20000
+  max_features: 500
+existing_datasets:
+- credit-g
+- credit-approval
+- diabetes
+- blood-transfusion-service-center
+- ilpd
+- wdbc
+- kc1
+- phoneme
+datasets:
+- task_id: 10093
+  dataset_id: 1462
+  name: banknote-authentication
+  rows: 1372
+  features: 5
+  class_balance:
+    major: 55.539358600583085
+    minor: 44.460641399416915
+  missing_percent: 0.0
+  estimated_minutes_per_autopilot_run: 1.27
+- task_id: 15
+  dataset_id: 15
+  name: breast-w
+  rows: 699
+  features: 10
+  class_balance:
+    major: 65.52217453505007
+    minor: 34.47782546494993
+  missing_percent: 0.22889842632331905
+  estimated_minutes_per_autopilot_run: 1.29
+- task_id: 167141
+  dataset_id: 40701
+  name: churn
+  rows: 5000
+  features: 21
+  class_balance:
+    major: 85.86
+    minor: 14.14
+  missing_percent: 0.0
+  estimated_minutes_per_autopilot_run: 19.43
+- task_id: 146819
+  dataset_id: 40994
+  name: climate-model-simulation-crashes
+  rows: 540
+  features: 21
+  class_balance:
+    major: 91.48148148148148
+    minor: 8.518518518518519
+  missing_percent: 0.0
+  estimated_minutes_per_autopilot_run: 2.1
+- task_id: 14954
+  dataset_id: 6332
+  name: cylinder-bands
+  rows: 540
+  features: 40
+  class_balance:
+    major: 57.77777777777777
+    minor: 42.22222222222222
+  missing_percent: 4.625
+  estimated_minutes_per_autopilot_run: 4.0
+- task_id: 125920
+  dataset_id: 23381
+  name: dresses-sales
+  rows: 500
+  features: 13
+  class_balance:
+    major: 57.99999999999999
+    minor: 42.0
+  missing_percent: 12.846153846153847
+  estimated_minutes_per_autopilot_run: 1.2
+- task_id: 3904
+  dataset_id: 1053
+  name: jm1
+  rows: 10885
+  features: 22
+  class_balance:
+    major: 80.65227377124484
+    minor: 19.347726228755167
+  missing_percent: 0.010439721050653527
+  estimated_minutes_per_autopilot_run: 44.31
+- task_id: 3913
+  dataset_id: 1063
+  name: kc2
+  rows: 522
+  features: 22
+  class_balance:
+    major: 79.50191570881226
+    minor: 20.49808429118774
+  missing_percent: 0.0
+  estimated_minutes_per_autopilot_run: 2.13
+- task_id: 3
+  dataset_id: 3
+  name: kr-vs-kp
+  rows: 3196
+  features: 37
+  class_balance:
+    major: 52.221526908635795
+    minor: 47.778473091364205
+  missing_percent: 0.0
+  estimated_minutes_per_autopilot_run: 21.88
+- task_id: 9978
+  dataset_id: 1487
+  name: ozone-level-8hr
+  rows: 2534
+  features: 73
+  class_balance:
+    major: 93.68587213891081
+    minor: 6.3141278610891876
+  missing_percent: 0.0
+  estimated_minutes_per_autopilot_run: 34.23
+- task_id: 3918
+  dataset_id: 1068
+  name: pc1
+  rows: 1109
+  features: 22
+  class_balance:
+    major: 93.05680793507665
+    minor: 6.943192064923355
+  missing_percent: 0.0
+  estimated_minutes_per_autopilot_run: 4.51
+- task_id: 3903
+  dataset_id: 1050
+  name: pc3
+  rows: 1563
+  features: 38
+  class_balance:
+    major: 89.76327575175944
+    minor: 10.236724248240563
+  missing_percent: 0.0
+  estimated_minutes_per_autopilot_run: 10.99
+- task_id: 3902
+  dataset_id: 1049
+  name: pc4
+  rows: 1458
+  features: 38
+  class_balance:
+    major: 87.79149519890261
+    minor: 12.208504801097392
+  missing_percent: 0.0
+  estimated_minutes_per_autopilot_run: 10.25
+- task_id: 14952
+  dataset_id: 4534
+  name: PhishingWebsites
+  rows: 11055
+  features: 31
+  class_balance:
+    major: 55.69425599276345
+    minor: 44.30574400723655
+  missing_percent: 0.0
+  estimated_minutes_per_autopilot_run: 63.42
+- task_id: 9957
+  dataset_id: 1494
+  name: qsar-biodeg
+  rows: 1055
+  features: 42
+  class_balance:
+    major: 66.25592417061611
+    minor: 33.74407582938389
+  missing_percent: 0.0
+  estimated_minutes_per_autopilot_run: 8.2
+- task_id: 3021
+  dataset_id: 38
+  name: sick
+  rows: 3772
+  features: 30
+  class_balance:
+    major: 93.87592788971368
+    minor: 6.1240721102863205
+  missing_percent: 5.358784022622834
+  estimated_minutes_per_autopilot_run: 20.94
+- task_id: 43
+  dataset_id: 44
+  name: spambase
+  rows: 4601
+  features: 58
+  class_balance:
+    major: 60.59552271245382
+    minor: 39.404477287546186
+  missing_percent: 0.0
+  estimated_minutes_per_autopilot_run: 49.38
+- task_id: 49
+  dataset_id: 50
+  name: tic-tac-toe
+  rows: 958
+  features: 10
+  class_balance:
+    major: 65.34446764091858
+    minor: 34.65553235908142
+  missing_percent: 0.0
+  estimated_minutes_per_autopilot_run: 1.77
+- task_id: 146820
+  dataset_id: 40983
+  name: wilt
+  rows: 4839
+  features: 6
+  class_balance:
+    major: 94.60632362058277
+    minor: 5.3936763794172355
+  missing_percent: 0.0
+  estimated_minutes_per_autopilot_run: 5.37
