@@ -118,13 +118,43 @@ def _wilcoxon_p(left: pd.Series, right: pd.Series) -> object:
         return ""
 
 
-def _run_anytime_scores(root: Path, method: str) -> pd.DataFrame:
+def _holm_adjust(frame: pd.DataFrame, p_column: str) -> pd.Series:
+    values = pd.to_numeric(frame[p_column], errors="coerce")
+    corrected = pd.Series(index=frame.index, dtype="float64")
+    numeric_positions = [
+        position
+        for position, value in enumerate(values.tolist())
+        if pd.notna(value)
+    ]
+    ordered = sorted(
+        numeric_positions,
+        key=lambda position: float(values.iloc[position]),
+    )
+    running = 0.0
+    m = len(numeric_positions)
+    for rank, position in enumerate(ordered, start=1):
+        raw = float(values.iloc[position])
+        adjusted = min(1.0, max(running, raw * (m - rank + 1)))
+        corrected.iloc[position] = adjusted
+        running = adjusted
+    return corrected
+
+
+def _run_anytime_scores(
+    root: Path,
+    method: str,
+    warm_used_only: bool = False,
+) -> pd.DataFrame:
     rows: list[dict[str, object]] = []
     for run_file in sorted(root.glob("runs/*/*/" + method + "/run.json")):
         try:
             details = json.loads(run_file.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
+        if warm_used_only:
+            warm = details.get("warm_start")
+            if not isinstance(warm, dict) or str(warm.get("used")).lower() != "true":
+                continue
         tuning = details.get("tuning")
         if not isinstance(tuning, list) or not tuning:
             continue
@@ -160,9 +190,10 @@ def _paired_anytime(
     root: Path,
     left_method: str,
     right_method: str,
+    warm_used_only: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    left = _run_anytime_scores(root, left_method)
-    right = _run_anytime_scores(root, right_method)
+    left = _run_anytime_scores(root, left_method, warm_used_only)
+    right = _run_anytime_scores(root, right_method, False)
     if left.empty or right.empty:
         columns = [
             "trials",
@@ -344,7 +375,11 @@ def _paired_ablation(
 def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
     output_dir.mkdir(parents=True, exist_ok=True)
     new = _completed(results_path)
-    ablation_path = output_dir / "results_ablation.csv"
+    benchmark_dir = PROJECT_ROOT / "benchmarks" / "v2"
+    if output_dir.resolve() == benchmark_dir.resolve():
+        ablation_path = benchmark_dir / "results_ablation.csv"
+    else:
+        ablation_path = output_dir / "results_ablation.csv"
     ablation = _completed(ablation_path)
     if not ablation.empty:
         ablation = ablation.copy()
@@ -513,11 +548,24 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
     comparisons_frame = pd.DataFrame(comparisons)
     comparisons_frame.to_csv(output_dir / "comparisons.csv", index=False)
 
-    benchmark = new[
-        ["dataset", "seed", "method", "test_auc", "seconds"]
-    ].copy() if not new.empty and {"seconds", "test_auc", "dataset", "seed", "method"}.issubset(new.columns) else pd.DataFrame(
-        columns=["dataset", "seed", "method", "test_auc", "seconds"]
+    benchmark_columns = [
+        "dataset",
+        "seed",
+        "method",
+        "test_auc",
+        "seconds",
+        "warm_start_used",
+    ]
+    available_columns = [
+        column for column in benchmark_columns if column in new.columns
+    ]
+    benchmark = (
+        new[available_columns].copy()
+        if not new.empty
+        else pd.DataFrame(columns=benchmark_columns)
     )
+    if "warm_start_used" not in benchmark.columns:
+        benchmark["warm_start_used"] = ""
     benchmark["test_auc"] = pd.to_numeric(
         benchmark["test_auc"], errors="coerce"
     )
@@ -536,14 +584,17 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
         "autopilot_warm_k4",
         "autopilot_planner",
     ):
-        auc_frame, time_frame, per_dataset_frame = _paired_ablation(
-            benchmark,
-            variant,
-            "autopilot",
-        )
-        ablation_auc_frames.append(auc_frame)
-        ablation_time_frames.append(time_frame)
-        ablation_per_dataset_frames.append(per_dataset_frame)
+        for baseline in ("autopilot", "autopilot_warm"):
+            if variant == "autopilot_warm" and baseline == "autopilot_warm":
+                continue
+            auc_frame, time_frame, per_dataset_frame = _paired_ablation(
+                benchmark,
+                variant,
+                baseline,
+            )
+            ablation_auc_frames.append(auc_frame)
+            ablation_time_frames.append(time_frame)
+            ablation_per_dataset_frames.append(per_dataset_frame)
 
     ablation_auc = pd.concat(
         ablation_auc_frames,
@@ -566,10 +617,141 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
         index=False,
     )
 
-    anytime_comparison, anytime_curves = _paired_anytime(
-        PROJECT_ROOT / "benchmarks" / "v2",
+    warm_count_rows: list[dict[str, object]] = []
+    used_only_auc_frames: list[pd.DataFrame] = []
+    used_only_time_frames: list[pd.DataFrame] = []
+    warm_methods = (
         "autopilot_warm",
-        "autopilot",
+        "autopilot_warm_shuffled",
+        "autopilot_warm_k2",
+        "autopilot_warm_k4",
+    )
+    for method in warm_methods:
+        method_rows = benchmark.loc[benchmark["method"].eq(method)]
+        used_count = int(
+            method_rows["warm_start_used"]
+            .astype(str)
+            .str.lower()
+            .eq("true")
+            .sum()
+        )
+        not_used_count = int(
+            method_rows["warm_start_used"]
+            .astype(str)
+            .str.lower()
+            .eq("false")
+            .sum()
+        )
+        unknown_count = int(len(method_rows) - used_count - not_used_count)
+        warm_count_rows.append({
+            "method": method,
+            "warm_start_used_true": used_count,
+            "warm_start_used_false": not_used_count,
+            "warm_start_used_unknown": unknown_count,
+            "deduplicated_runs": len(method_rows),
+        })
+    warm_counts = pd.DataFrame(warm_count_rows)
+    warm_counts.to_csv(output_dir / "warm_start_used_counts.csv", index=False)
+
+    for variant in ("autopilot_warm_k2", "autopilot_warm_k4"):
+        used_variant_rows = benchmark.loc[
+            benchmark["method"].eq(variant)
+            & benchmark["warm_start_used"].astype(str).str.lower().eq("true"),
+            ["dataset", "seed"],
+        ].drop_duplicates()
+        if used_variant_rows.empty:
+            continue
+        used_subset = benchmark.merge(
+            used_variant_rows,
+            on=["dataset", "seed"],
+            how="inner",
+        )
+        for baseline in ("autopilot", "autopilot_warm"):
+            auc_frame, time_frame, _ = _paired_ablation(
+                used_subset,
+                variant,
+                baseline,
+            )
+            if not auc_frame.empty:
+                auc_frame["scope"] = "warm_start_used_only"
+                used_only_auc_frames.append(auc_frame)
+            if not time_frame.empty:
+                time_frame["scope"] = "warm_start_used_only"
+                used_only_time_frames.append(time_frame)
+
+    used_only_auc = (
+        pd.concat(used_only_auc_frames, ignore_index=True)
+        if used_only_auc_frames
+        else pd.DataFrame()
+    )
+    used_only_time = (
+        pd.concat(used_only_time_frames, ignore_index=True)
+        if used_only_time_frames
+        else pd.DataFrame()
+    )
+    used_only_auc.to_csv(
+        output_dir / "k2_k4_warm_used_auc_ablations.csv",
+        index=False,
+    )
+    used_only_time.to_csv(
+        output_dir / "k2_k4_warm_used_time_ablations.csv",
+        index=False,
+    )
+
+    benchmark_root = PROJECT_ROOT / "benchmarks" / "v2"
+    anytime_comparison_frames: list[pd.DataFrame] = []
+    anytime_curves_frames: list[pd.DataFrame] = []
+    variants = (
+        "autopilot_warm",
+        "autopilot_warm_shuffled",
+        "autopilot_warm_k2",
+        "autopilot_warm_k4",
+    )
+    for left_method in variants:
+        for right_method in ("autopilot", "autopilot_warm"):
+            if left_method == "autopilot_warm" and right_method == "autopilot_warm":
+                continue
+            comparison, curves = _paired_anytime(
+                benchmark_root,
+                left_method,
+                right_method,
+                False,
+            )
+            if not comparison.empty:
+                comparison["scope"] = "all_runs"
+                anytime_comparison_frames.append(comparison)
+            anytime_curves_frames.append(curves)
+
+    for left_method in ("autopilot_warm_k2", "autopilot_warm_k4"):
+        for right_method in ("autopilot", "autopilot_warm"):
+            comparison, curves = _paired_anytime(
+                benchmark_root,
+                left_method,
+                right_method,
+                True,
+            )
+            if not comparison.empty:
+                comparison["scope"] = "warm_start_used_only"
+                anytime_comparison_frames.append(comparison)
+            anytime_curves_frames.append(curves)
+
+    anytime_comparison = (
+        pd.concat(anytime_comparison_frames, ignore_index=True)
+        if anytime_comparison_frames
+        else pd.DataFrame()
+    )
+    if not anytime_comparison.empty and "wilcoxon_p" in anytime_comparison:
+        anytime_comparison["wilcoxon_p"] = pd.to_numeric(
+            anytime_comparison["wilcoxon_p"], errors="coerce"
+        )
+        anytime_comparison["holm_wilcoxon_p"] = _holm_adjust(
+            anytime_comparison,
+            "wilcoxon_p",
+        )
+    anytime_curves = (
+        pd.concat(anytime_curves_frames, ignore_index=True)
+        if anytime_curves_frames
+        else pd.DataFrame()
     )
     anytime_comparison.to_csv(
         output_dir / "anytime_comparisons.csv",
@@ -645,7 +827,18 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
 
         if not anytime_curves.empty:
             fig, ax = plt.subplots(figsize=(10, 5))
-            for method, group in anytime_curves.groupby("method"):
+            for method in (
+                "autopilot",
+                "autopilot_warm",
+                "autopilot_warm_shuffled",
+                "autopilot_warm_k2",
+                "autopilot_warm_k4",
+            ):
+                group = anytime_curves.loc[
+                    anytime_curves["method"].eq(method)
+                ]
+                if group.empty:
+                    continue
                 means = (
                     group.groupby("trials", as_index=False)["best_cv"]
                     .mean()
@@ -659,7 +852,7 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
                 )
             ax.set_xlabel("Tuning trials")
             ax.set_ylabel("Best paired CV ROC-AUC")
-            ax.set_title("Phase 7 warm vs plain anytime CV curves")
+            ax.set_title("Phase 8 anytime CV curves")
             ax.legend()
             fig.tight_layout()
             fig.savefig(output_dir / "anytime_curves.png", dpi=150)
@@ -701,6 +894,16 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
         [
             "",
             "## Direct ablations: variant versus plain",
+            "",
+            "## Warm-start usage",
+            "",
+            _markdown_table(warm_counts),
+            "",
+            "k2 and k4 runs with `warm_start_used=false` are identical to plain by design because no close stored dataset was available.",
+            "",
+            "## k2/k4 warm-start-used-only AUC",
+            "",
+            _markdown_table(used_only_auc),
             "",
             "### Paired AUC comparison",
             "",

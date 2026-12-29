@@ -478,6 +478,11 @@ def _run_worker(
                 "context": search.warm_start_context,
                 "suggestions": search.warm_start_suggestions,
             },
+            "planner": (
+                search.planner_details
+                if method == "autopilot_planner"
+                else None
+            ),
         }
         (run_dir / "run.json").write_text(
             json.dumps(run_details, indent=2),

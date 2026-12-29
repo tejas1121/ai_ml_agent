@@ -53,6 +53,106 @@ def test_runner_resume_skips_only_completed_rows(tmp_path: Path):
     assert finished == {("tiny", 0, "autopilot")}
 
 
+def test_planner_run_json_saves_full_planner_details(
+    tmp_path: Path,
+    monkeypatch,
+):
+    train = pd.DataFrame({"x": [1, 2, 3, 4]}, index=[10, 11, 12, 13])
+    test = pd.DataFrame({"x": [5, 6]}, index=[20, 21])
+    y_train = pd.Series([0, 1, 0, 1], index=train.index)
+    y_test = pd.Series([0, 1], index=test.index)
+    monkeypatch.setattr(
+        run_benchmark_v2,
+        "load_dataset",
+        lambda dataset, seed: (train, test, y_train, y_test),
+    )
+    monkeypatch.setattr(
+        run_benchmark_v2,
+        "_load_config",
+        lambda: {
+            "cv_folds": 5,
+            "llm": {"base_url": "http://localhost:11434"},
+        },
+    )
+    monkeypatch.setattr(run_benchmark_v2, "_check_ollama", lambda config: None)
+    output_dir = tmp_path / "benchmarks" / "v2"
+    monkeypatch.setattr(run_benchmark_v2, "OUTPUT_DIR", output_dir)
+
+    class FakeSearch:
+        report = type("Report", (), {"task": "binary"})()
+        chosen = [type("Model", (), {"name": "logistic_regression"})()]
+        chosen_cv = type("CV", (), {"mean": 0.82})()
+        meta_features = {
+            "dataset_hash": "tiny-hash",
+            "features": [1.0] * 8,
+            "task_type": "binary",
+            "n_classes": 2,
+        }
+        memory_models = [{
+            "model_family": "logistic_regression",
+            "cv_score": 0.82,
+            "best_parameters": {"C": 1.0},
+        }]
+        warm_start_context = {"retrieved_datasets": [], "status": "disabled"}
+        warm_start_suggestions = []
+        tuning = []
+        planner_details = {
+            "enabled": True,
+            "status": "stopped",
+            "reason": "duplicate limit",
+            "starting_cv_score": 0.82,
+            "final_cv_score": 0.82,
+            "llm_calls": 3,
+            "attempts": [{
+                "action": {"family": "catboost"},
+                "status": "duplicate",
+                "accepted": False,
+                "cv_score": 0.82,
+            }],
+            "reliability": {"duplicate_rate": 0.333},
+        }
+        X = None
+        y = None
+
+    def fake_search_models(frame, target, task, **kwargs):
+        fake = FakeSearch()
+        fake.X = frame.drop(columns=[target]).copy()
+        fake.y = frame[target].to_numpy()
+        return fake
+
+    class FakePipeline:
+        def fit(self, X, y):
+            return self
+
+    monkeypatch.setattr(run_benchmark_v2, "search_models", fake_search_models)
+    monkeypatch.setattr(
+        run_benchmark_v2,
+        "final_pipeline",
+        lambda report, chosen: FakePipeline(),
+    )
+    monkeypatch.setattr(
+        run_benchmark_v2,
+        "score_on_test",
+        lambda pipeline, test_frame, search: (0.9, 0.8),
+    )
+
+    result = run_benchmark_v2._run_worker(
+        "tiny",
+        0,
+        "autopilot_planner",
+        max_trials=1,
+        time_budget=10,
+        seeds=[0],
+    )
+
+    assert result["status"] == "completed"
+    run_file = output_dir / "runs" / "tiny" / "0" / "autopilot_planner" / "run.json"
+    details = json.loads(run_file.read_text(encoding="utf-8"))
+    assert details["planner"]["enabled"] is True
+    assert details["planner"]["attempts"][0]["status"] == "duplicate"
+    assert details["planner"]["llm_calls"] == 3
+
+
 def test_old_pass1_header_is_upgraded_by_name(tmp_path: Path):
     csv_path = tmp_path / "results.csv"
     with csv_path.open("w", newline="", encoding="utf-8") as result_file:
@@ -326,6 +426,18 @@ def test_analysis_ranks_use_only_common_dataset_seed_pairs(
     assert "- Common (dataset, seed) pairs shared by every method: **1**" in (
         output / "summary.md"
     ).read_text(encoding="utf-8")
+
+
+def test_holm_adjusted_anytime_p_values():
+    import pandas as pd
+    from scripts.analyze_benchmark_v2 import _holm_adjust
+
+    frame = pd.DataFrame({"wilcoxon_p": [0.01, 0.04, 0.20]})
+    corrected = _holm_adjust(frame, "wilcoxon_p")
+
+    assert abs(corrected.iloc[0] - 0.03) < 1e-12
+    assert abs(corrected.iloc[1] - 0.08) < 1e-12
+    assert abs(corrected.iloc[2] - 0.20) < 1e-12
 
 
 def test_anytime_curves_use_saved_trial_history(tmp_path: Path):
