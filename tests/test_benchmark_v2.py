@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import pandas as pd
+import pytest
 from scripts import run_benchmark_v2
 from scripts.analyze_benchmark_v2 import analyze
 
@@ -383,6 +384,52 @@ def test_old_pass1_header_is_upgraded_by_name(tmp_path: Path):
     assert pd.isna(frame.iloc[0]["warm_start_used"])
     assert frame.iloc[0]["error"] == "old pass-1 failure"
     assert run_benchmark_v2._read_finished(csv_path) == set()
+
+
+def test_cc18_pass1_header_is_upgraded_and_backed_up(tmp_path: Path):
+    csv_path = tmp_path / "results_cc18.csv"
+    old_header = (
+        "dataset,seed,method,test_auc,cv_auc,metric,selected_model,seconds,"
+        "planner_duplicate_rate,warm_memory_datasets,warm_start_used,"
+        "tuning_stop_reason,status,error\n"
+    )
+    old_row = (
+        "banknote-authentication,0,autopilot_warm,,,,,1.5,,[],false,"
+        "trial limit,failed,old pass-1 failure\n"
+    )
+    original_content = old_header + old_row
+    csv_path.write_text(original_content, encoding="utf-8", newline="")
+
+    assert run_benchmark_v2._upgrade_results_header(csv_path) is True
+
+    with csv_path.open("r", newline="", encoding="utf-8") as result_file:
+        reader = csv.DictReader(result_file)
+        assert reader.fieldnames == list(run_benchmark_v2.RESULT_COLUMNS)
+        row = next(reader)
+    assert row["dataset"] == "banknote-authentication"
+    assert row["seconds"] == "1.5"
+    assert row["tuning_stop_reason"] == "trial limit"
+    assert row["error"] == "old pass-1 failure"
+    assert row["warm_memory_skipped"] == ""
+
+    backups = list(tmp_path.glob("results_cc18_backup_*.csv"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == original_content
+
+
+def test_unknown_results_column_is_rejected_without_rewriting(tmp_path: Path):
+    csv_path = tmp_path / "results_cc18.csv"
+    original_content = (
+        ",".join((*run_benchmark_v2.OLD_RESULT_COLUMNS, "unexpected")) + "\n"
+        + ",".join(("tiny", "0", "autopilot", "", "", "roc_auc", "", "1", "", "", "", "extra")) + "\n"
+    )
+    csv_path.write_text(original_content, encoding="utf-8", newline="")
+
+    with pytest.raises(ValueError, match="Unexpected columns"):
+        run_benchmark_v2._upgrade_results_header(csv_path)
+
+    assert csv_path.read_text(encoding="utf-8") == original_content
+    assert list(tmp_path.glob("results_cc18_backup_*.csv")) == []
 
 
 def test_worker_never_passes_stage_i_test_rows_to_search(monkeypatch):

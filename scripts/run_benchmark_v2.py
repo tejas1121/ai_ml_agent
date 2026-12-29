@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from datetime import datetime
 import json
 import random
 import subprocess
@@ -88,45 +89,37 @@ RESULTS_FILE = OUTPUT_DIR / "results.csv"
 
 
 def _upgrade_results_header(csv_path: Path) -> bool:
-    """Rewrite an old pass-1 results file under the current header."""
+    """Upgrade any known older results schema without discarding its rows."""
     if not csv_path.exists() or csv_path.stat().st_size == 0:
         return False
     with csv_path.open("r", newline="", encoding="utf-8") as result_file:
         reader = csv.DictReader(result_file)
         fieldnames = reader.fieldnames
+        if fieldnames is None:
+            raise ValueError(f"Missing header in {csv_path}")
+        unknown_columns = set(fieldnames) - set(RESULT_COLUMNS)
+        if unknown_columns or len(fieldnames) != len(set(fieldnames)):
+            raise ValueError(
+                f"Unexpected columns in {csv_path}: {fieldnames!r}"
+            )
+        if fieldnames == list(RESULT_COLUMNS):
+            return False
         rows = list(reader)
-    if fieldnames == list(OLD_RESULT_COLUMNS):
-        backup_path = csv_path.with_name("results_pass1_backup.csv")
-        if csv_path.resolve() == RESULTS_FILE.resolve() and not backup_path.exists():
-            import shutil
 
-            shutil.copy2(csv_path, backup_path)
-        with csv_path.open("w", newline="", encoding="utf-8") as result_file:
-            writer = csv.DictWriter(result_file, fieldnames=RESULT_COLUMNS)
-            writer.writeheader()
-            for row in rows:
-                upgraded = dict(row)
-                upgraded["warm_memory_datasets"] = ""
-                upgraded["warm_start_used"] = ""
-                upgraded["warm_memory_skipped"] = ""
-                upgraded["tuning_stop_reason"] = ""
-                writer.writerow(upgraded)
-        return True
-    if fieldnames == list(PHASE7_UPGRADED_RESULT_COLUMNS):
-        with csv_path.open("w", newline="", encoding="utf-8") as result_file:
-            writer = csv.DictWriter(result_file, fieldnames=RESULT_COLUMNS)
-            writer.writeheader()
-            for row in rows:
-                upgraded = dict(row)
-                upgraded["warm_memory_skipped"] = ""
-                upgraded["tuning_stop_reason"] = ""
-                writer.writerow(upgraded)
-        return True
-    if fieldnames != list(RESULT_COLUMNS):
-        raise ValueError(
-            f"Unexpected columns in {csv_path}: {fieldnames!r}"
-        )
-    return False
+    backup_stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    backup_path = csv_path.with_name(
+        f"{csv_path.stem}_backup_{backup_stamp}{csv_path.suffix}"
+    )
+    import shutil
+
+    shutil.copy2(csv_path, backup_path)
+
+    with csv_path.open("w", newline="", encoding="utf-8") as result_file:
+        writer = csv.DictWriter(result_file, fieldnames=RESULT_COLUMNS)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({column: row.get(column, "") for column in RESULT_COLUMNS})
+    return True
 
 
 def _load_config(config_path: str | Path | None = None) -> dict[str, Any]:
