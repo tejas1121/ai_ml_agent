@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Sequence
 
 import pandas as pd
 from scipy.stats import wilcoxon
@@ -75,6 +76,65 @@ def _completed(path: Path) -> pd.DataFrame:
     return frame
 
 
+def _benchmark_results(paths: list[Path]) -> pd.DataFrame:
+    frames: list[pd.DataFrame] = []
+    ordered_paths = sorted(
+        enumerate(paths),
+        key=lambda item: (item[1].stat().st_mtime_ns, item[0]),
+    )
+    for _, path in ordered_paths:
+        if not path.is_file():
+            raise FileNotFoundError(f"Benchmark results file not found: {path}")
+        frame = pd.read_csv(path)
+        if frame.empty:
+            frame["source_file"] = pd.Series(dtype="object")
+            continue
+        frame["source_file"] = str(path.resolve())
+        frame["source_row"] = frame.index + 2
+        group_ids: list[int] = []
+        prior_key: tuple[object, object] | None = None
+        group_id = -1
+        for dataset, seed in zip(frame["dataset"], frame["seed"]):
+            key = (dataset, seed)
+            if key != prior_key:
+                group_id += 1
+                prior_key = key
+            group_ids.append(group_id)
+        frame["_pass_group"] = group_ids
+        if "status" in frame.columns:
+            frame = frame.loc[
+                frame["status"].astype(str).eq("completed")
+            ].copy()
+        if {"dataset", "seed", "method"}.issubset(frame.columns):
+            frame = frame.drop_duplicates(
+                subset=["dataset", "seed", "method"],
+                keep="last",
+            ).copy()
+        if path.stem.lower() == "results_ablation":
+            frame.loc[
+                frame["method"].eq("autopilot_warm"), "method"
+            ] = "warm_mem7"
+        elif path.stem.lower() in {"results_cc18", "results_timing"}:
+            frame.loc[
+                frame["method"].eq("autopilot_warm"), "method"
+            ] = "warm_mem26"
+        frame["_source_priority"] = path.stat().st_mtime_ns
+        frames.append(frame)
+
+    if not frames:
+        return pd.DataFrame()
+    combined = pd.concat(frames, ignore_index=True, sort=False)
+    if {"dataset", "seed", "method"}.issubset(combined.columns):
+        combined = combined.sort_values(
+            ["_source_priority", "source_row"],
+            kind="stable",
+        ).drop_duplicates(
+            subset=["dataset", "seed", "method"],
+            keep="last",
+        )
+    return combined.drop(columns=["_source_priority"], errors="ignore")
+
+
 def _load_stage_i() -> pd.DataFrame:
     frames: list[pd.DataFrame] = []
 
@@ -84,23 +144,27 @@ def _load_stage_i() -> pd.DataFrame:
         agent["method"] = agent["method"].map(
             {"plain": "agent_plain", "memory": "agent_memory"}
         )
-        frames.append(agent[["dataset", "seed", "method", "test_auc"]])
+        agent["source_file"] = str(FROZEN_DIR / "agent_results.csv")
+        frames.append(agent[["dataset", "seed", "method", "test_auc", "source_file"]])
 
     zoo = _completed(FROZEN_DIR / "zoo_results.csv")
     if not zoo.empty:
         zoo = zoo.rename(columns={"test_auc": "test_auc"}).copy()
         zoo["method"] = "zoo"
-        frames.append(zoo[["dataset", "seed", "method", "test_auc"]])
+        zoo["source_file"] = str(FROZEN_DIR / "zoo_results.csv")
+        frames.append(zoo[["dataset", "seed", "method", "test_auc", "source_file"]])
 
     baselines = _completed(FROZEN_DIR / "baselines.csv")
     if not baselines.empty:
         frames.append(
             baselines.loc[
                 baselines["method"].isin(["xgboost_default", "autogluon"])
-            ][["dataset", "seed", "method", "test_auc"]]
+            ][["dataset", "seed", "method", "test_auc"]].assign(
+                source_file=str(FROZEN_DIR / "baselines.csv")
+            )
         )
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(
-        columns=["dataset", "seed", "method", "test_auc"]
+        columns=["dataset", "seed", "method", "test_auc", "source_file"]
     )
 
 
@@ -240,6 +304,184 @@ def _paired_anytime(
     )
     return pd.DataFrame(comparison_rows), curve_rows
 
+
+def _run_details_for_result(row: pd.Series) -> dict[str, object] | None:
+    source_path = Path(str(row.get("source_file", "")))
+    if not source_path.is_file():
+        return None
+    result_method = str(row.get("method", ""))
+    run_method = (
+        "autopilot_warm"
+        if result_method in {"warm_mem7", "warm_mem26"}
+        else result_method
+    )
+    run_dirs = (
+        source_path.parent / "runs" / source_path.stem,
+        source_path.parent / "runs",
+    )
+    for run_root in run_dirs:
+        run_file = (
+            run_root
+            / str(row["dataset"])
+            / str(int(row["seed"]))
+            / run_method
+            / "run.json"
+        )
+        if not run_file.is_file():
+            continue
+        try:
+            details = json.loads(run_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if (
+            details.get("dataset", row["dataset"]) != row["dataset"]
+            or details.get("method", run_method) != run_method
+        ):
+            continue
+        try:
+            if int(details.get("seed", row["seed"])) != int(row["seed"]):
+                continue
+        except (TypeError, ValueError):
+            continue
+        recorded_stem = details.get("results_file_stem")
+        if recorded_stem and recorded_stem != source_path.stem:
+            continue
+        try:
+            if abs(float(details["test_auc"]) - float(row["test_auc"])) > 1e-12:
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        if result_method in {"warm_mem7", "warm_mem26"} and not recorded_stem:
+            warm_details = details.get("warm_start")
+            warm_datasets = (
+                warm_details.get("memory_datasets", [])
+                if isinstance(warm_details, dict)
+                else []
+            )
+            expected_count = 7 if result_method == "warm_mem7" else 26
+            if len(set(warm_datasets)) != expected_count:
+                continue
+        return details
+    return None
+
+
+def _run_anytime_scores_for_rows(
+    rows: pd.DataFrame,
+    method: str,
+    warm_used_only: bool = False,
+) -> pd.DataFrame:
+    result_rows: list[dict[str, object]] = []
+    selected = rows.loc[rows["method"].eq(method)]
+    if warm_used_only:
+        selected = selected.loc[
+            selected["warm_start_used"].astype(str).str.lower().eq("true")
+        ]
+    for _, row in selected.iterrows():
+        details = _run_details_for_result(row)
+        if details is None:
+            continue
+        tuning = details.get("tuning")
+        if not isinstance(tuning, list):
+            continue
+        for checkpoint in (1, 3, 5, 10, 20):
+            model_scores: list[float] = []
+            for model in tuning:
+                history = model.get("trial_history") if isinstance(model, dict) else None
+                if not isinstance(history, list):
+                    continue
+                scores = [
+                    float(item["cv_score"])
+                    for item in history
+                    if isinstance(item, dict)
+                    and isinstance(item.get("cv_score"), (int, float))
+                    and int(item.get("trial", 0)) <= checkpoint
+                ]
+                if scores:
+                    model_scores.append(max(scores))
+            if model_scores:
+                result_rows.append({
+                    "dataset": str(row["dataset"]),
+                    "seed": int(row["seed"]),
+                    "method": method,
+                    "trials": checkpoint,
+                    "best_cv": max(model_scores),
+                    "source_file": str(row["source_file"]),
+                })
+    return pd.DataFrame(result_rows)
+
+
+def _paired_anytime_from_rows(
+    benchmark: pd.DataFrame,
+    left_method: str,
+    right_method: str,
+    left_warm_used_only: bool = False,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    left = _run_anytime_scores_for_rows(
+        benchmark,
+        left_method,
+        left_warm_used_only,
+    )
+    right = _run_anytime_scores_for_rows(benchmark, right_method)
+    if left.empty or right.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    curves = left.merge(
+        right,
+        on=["dataset", "seed", "trials"],
+        suffixes=("_left", "_right"),
+        how="inner",
+    )
+    comparison_rows: list[dict[str, object]] = []
+    for checkpoint in (1, 3, 5, 10, 20):
+        subset = curves.loc[curves["trials"].eq(checkpoint)]
+        if subset.empty:
+            continue
+        difference = subset["best_cv_left"] - subset["best_cv_right"]
+        comparison_rows.append({
+            "trials": checkpoint,
+            "left_method": left_method,
+            "right_method": right_method,
+            "paired_runs": len(subset),
+            "mean_difference": float(difference.mean()),
+            "wilcoxon_p": _wilcoxon_p(
+                subset["best_cv_left"],
+                subset["best_cv_right"],
+            ),
+        })
+    left_curves = curves[
+        [
+            "dataset",
+            "seed",
+            "trials",
+            "method_left",
+            "best_cv_left",
+            "source_file_left",
+        ]
+    ].rename(columns={
+        "method_left": "method",
+        "best_cv_left": "best_cv",
+        "source_file_left": "source_file",
+    })
+    right_curves = curves[
+        [
+            "dataset",
+            "seed",
+            "trials",
+            "method_right",
+            "best_cv_right",
+            "source_file_right",
+        ]
+    ].rename(columns={
+        "method_right": "method",
+        "best_cv_right": "best_cv",
+        "source_file_right": "source_file",
+    })
+    curve_rows = pd.concat(
+        [left_curves, right_curves],
+        ignore_index=True,
+    )
+    return pd.DataFrame(comparison_rows), curve_rows
+
+
 def _paired_ablation(
     benchmark: pd.DataFrame,
     variant: str,
@@ -247,22 +489,33 @@ def _paired_ablation(
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """Create paired AUC, time, and per-dataset ablation tables."""
     columns = ["dataset", "seed", "test_auc", "seconds"]
+    metadata_columns = [
+        column
+        for column in ("source_file", "_pass_group", "benchmark_pass_id")
+        if column in benchmark.columns
+    ]
     left = benchmark.loc[
         benchmark["method"].eq(variant),
-        columns,
+        columns + metadata_columns,
     ].rename(
         columns={
             "test_auc": "variant_auc",
             "seconds": "variant_seconds",
+            "source_file": "variant_source_file",
+            "_pass_group": "variant_pass_group",
+            "benchmark_pass_id": "variant_pass_id",
         }
     )
     right = benchmark.loc[
         benchmark["method"].eq(baseline),
-        columns,
+        columns + metadata_columns,
     ].rename(
         columns={
             "test_auc": "baseline_auc",
             "seconds": "baseline_seconds",
+            "source_file": "baseline_source_file",
+            "_pass_group": "baseline_pass_group",
+            "benchmark_pass_id": "baseline_pass_id",
         }
     )
     paired = left.merge(
@@ -298,6 +551,9 @@ def _paired_ablation(
                 "mean_time_difference",
                 "median_time_difference",
                 "time_wilcoxon_p",
+                "timing_pass",
+                "same_pass_pairs",
+                "different_pass_pairs",
             ]
         )
         per_dataset = pd.DataFrame(
@@ -335,9 +591,52 @@ def _paired_ablation(
     paired["time_difference"] = (
         paired["variant_seconds"] - paired["baseline_seconds"]
     )
+    if {
+        "variant_source_file",
+        "baseline_source_file",
+        "variant_pass_group",
+        "baseline_pass_group",
+    }.issubset(paired.columns):
+        labels: list[str] = []
+        for _, pair in paired.iterrows():
+            pass_ids_exist = (
+                "variant_pass_id" in paired.columns
+                and "baseline_pass_id" in paired.columns
+            )
+            left_pass_id = (
+                str(pair["variant_pass_id"])
+                if pass_ids_exist and pd.notna(pair["variant_pass_id"])
+                else ""
+            )
+            right_pass_id = (
+                str(pair["baseline_pass_id"])
+                if pass_ids_exist and pd.notna(pair["baseline_pass_id"])
+                else ""
+            )
+            pass_id_matches = (
+                left_pass_id == right_pass_id
+                if left_pass_id and right_pass_id
+                else not left_pass_id and not right_pass_id
+            )
+            is_same_pass = (
+                pair["variant_source_file"] == pair["baseline_source_file"]
+                and pair["variant_pass_group"] == pair["baseline_pass_group"]
+                and pass_id_matches
+            )
+            labels.append("same pass" if is_same_pass else "different passes")
+        paired["timing_pass"] = labels
+    else:
+        paired["timing_pass"] = "different passes"
     faster = int((paired["time_difference"] < -1e-12).sum())
     slower = int((paired["time_difference"] > 1e-12).sum())
     time_ties = int((paired["time_difference"].abs() <= 1e-12).sum())
+    same_pass_pairs = int(paired["timing_pass"].eq("same pass").sum())
+    different_pass_pairs = len(paired) - same_pass_pairs
+    timing_pass = (
+        "same pass"
+        if same_pass_pairs == len(paired)
+        else "different passes"
+    )
     time_table = pd.DataFrame(
         [{
             "variant": variant,
@@ -356,6 +655,9 @@ def _paired_ablation(
                 paired["variant_seconds"],
                 paired["baseline_seconds"],
             ),
+            "timing_pass": timing_pass,
+            "same_pass_pairs": same_pass_pairs,
+            "different_pass_pairs": different_pass_pairs,
         }]
     )
 
@@ -366,79 +668,76 @@ def _paired_ablation(
             mean_auc_difference=("auc_difference", "mean"),
             mean_time_difference=("time_difference", "mean"),
             median_time_difference=("time_difference", "median"),
+            same_pass_pairs=(
+                "timing_pass",
+                lambda values: int(values.eq("same pass").sum()),
+            ),
+            different_pass_pairs=(
+                "timing_pass",
+                lambda values: int(values.eq("different passes").sum()),
+            ),
         )
+    )
+    per_dataset["timing_pass"] = per_dataset.apply(
+        lambda row: (
+            "same pass"
+            if row["same_pass_pairs"] == row["paired_runs"]
+            else "different passes"
+        ),
+        axis=1,
     )
     per_dataset.insert(1, "variant", variant)
     per_dataset.insert(2, "baseline", baseline)
     return auc_table, time_table, per_dataset
 
-def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
+def analyze(
+    results_paths: Path | Sequence[Path],
+    output_dir: Path,
+) -> dict[str, object]:
     output_dir.mkdir(parents=True, exist_ok=True)
-    new = _completed(results_path)
-    benchmark_dir = PROJECT_ROOT / "benchmarks" / "v2"
-    extra_frames: list[pd.DataFrame] = []
-    if output_dir.resolve() == benchmark_dir.resolve():
-        cc18_path = benchmark_dir / "results_cc18.csv"
-        cc18 = _completed(cc18_path)
-        if not cc18.empty:
-            cc18 = cc18.copy()
-            cc18["test_auc"] = pd.to_numeric(cc18["test_auc"], errors="coerce")
-            if "seconds" in cc18.columns:
-                cc18["seconds"] = pd.to_numeric(cc18["seconds"], errors="coerce")
-            extra_frames.append(cc18)
-    if output_dir.resolve() == benchmark_dir.resolve():
-        ablation_path = benchmark_dir / "results_ablation.csv"
-    else:
-        ablation_path = output_dir / "results_ablation.csv"
-    ablation = _completed(ablation_path)
-    if not ablation.empty:
-        ablation = ablation.copy()
-        ablation["test_auc"] = pd.to_numeric(
-            ablation["test_auc"], errors="coerce"
-        )
-        if "seconds" in ablation.columns:
-            ablation["seconds"] = pd.to_numeric(
-                ablation["seconds"], errors="coerce"
-            )
-        benchmark_rows = pd.concat(
-            [new, ablation, *extra_frames],
-            ignore_index=True,
-        )
-        benchmark_rows = benchmark_rows.drop_duplicates(
-            subset=["dataset", "seed", "method"],
-            keep="last",
-        )
-        new = benchmark_rows
-    elif extra_frames:
-        benchmark_rows = pd.concat(
-            [new, *extra_frames],
-            ignore_index=True,
-        ).drop_duplicates(
-            subset=["dataset", "seed", "method"],
-            keep="last",
-        )
-        new = benchmark_rows
+    requested_paths = (
+        [results_paths]
+        if isinstance(results_paths, Path)
+        else list(results_paths)
+    )
+    new = _benchmark_results(requested_paths)
     stage_i = _load_stage_i()
     if not new.empty:
         new = new.rename(columns={"test_auc": "test_auc"}).copy()
         new["test_auc"] = pd.to_numeric(new["test_auc"], errors="coerce")
         if "seconds" in new.columns:
             new["seconds"] = pd.to_numeric(new["seconds"], errors="coerce")
-    combined = pd.concat(
-        [
-            stage_i,
-            new[["dataset", "seed", "method", "test_auc"]]
-            if not new.empty
-            else pd.DataFrame(columns=["dataset", "seed", "method", "test_auc"]),
-        ],
-        ignore_index=True,
+    benchmark_join_columns = [
+        "dataset",
+        "seed",
+        "method",
+        "test_auc",
+        "source_file",
+    ]
+    benchmark_join = (
+        new[benchmark_join_columns]
+        if not new.empty
+        else pd.DataFrame(columns=benchmark_join_columns)
+    )
+    combined = (
+        benchmark_join.copy()
+        if stage_i.empty
+        else pd.concat([stage_i, benchmark_join], ignore_index=True)
     ).dropna(subset=["test_auc"])
 
     combined.to_csv(output_dir / "joined_results.csv", index=False)
 
     all_available_auc = (
         combined.groupby("method", as_index=False)
-        .agg(mean_test_auc=("test_auc", "mean"), runs=("test_auc", "count"))
+        .agg(
+            mean_test_auc=("test_auc", "mean"),
+            runs=("test_auc", "count"),
+            datasets=("dataset", "nunique"),
+            source_files=(
+                "source_file",
+                lambda values: "; ".join(sorted(set(values.dropna()))),
+            ),
+        )
     )
     all_available_auc = all_available_auc.sort_values(
         "mean_test_auc", ascending=False
@@ -478,7 +777,10 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
     mean_auc.to_csv(output_dir / "paired_mean_auc.csv", index=False)
 
     all_available_per_dataset = (
-        combined.groupby(["dataset", "method"], as_index=False)["test_auc"]
+        combined.groupby(
+            ["dataset", "method", "source_file"],
+            as_index=False,
+        )["test_auc"]
         .mean()
     )
     all_available_per_dataset.to_csv(
@@ -574,6 +876,12 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
         "test_auc",
         "seconds",
         "warm_start_used",
+        "source_file",
+        "source_row",
+        "_pass_group",
+        "benchmark_pass_id",
+        "warm_memory_datasets",
+        "warm_memory_skipped",
     ]
     available_columns = [
         column for column in benchmark_columns if column in new.columns
@@ -597,14 +905,15 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
     ablation_time_frames: list[pd.DataFrame] = []
     ablation_per_dataset_frames: list[pd.DataFrame] = []
     for variant in (
-        "autopilot_warm",
+        "warm_mem7",
+        "warm_mem26",
         "autopilot_warm_shuffled",
         "autopilot_warm_k2",
         "autopilot_warm_k4",
         "autopilot_planner",
     ):
-        for baseline in ("autopilot", "autopilot_warm"):
-            if variant == "autopilot_warm" and baseline == "autopilot_warm":
+        for baseline in ("autopilot", "warm_mem26"):
+            if variant == baseline:
                 continue
             auc_frame, time_frame, per_dataset_frame = _paired_ablation(
                 benchmark,
@@ -615,18 +924,28 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
             ablation_time_frames.append(time_frame)
             ablation_per_dataset_frames.append(per_dataset_frame)
 
-    ablation_auc = pd.concat(
-        ablation_auc_frames,
-        ignore_index=True,
-    ) if ablation_auc_frames else pd.DataFrame()
-    ablation_time = pd.concat(
-        ablation_time_frames,
-        ignore_index=True,
-    ) if ablation_time_frames else pd.DataFrame()
-    ablation_per_dataset = pd.concat(
-        ablation_per_dataset_frames,
-        ignore_index=True,
-    ) if ablation_per_dataset_frames else pd.DataFrame()
+    nonempty_auc_frames = [frame for frame in ablation_auc_frames if not frame.empty]
+    nonempty_time_frames = [
+        frame for frame in ablation_time_frames if not frame.empty
+    ]
+    nonempty_per_dataset_frames = [
+        frame for frame in ablation_per_dataset_frames if not frame.empty
+    ]
+    ablation_auc = (
+        pd.concat(nonempty_auc_frames, ignore_index=True)
+        if nonempty_auc_frames
+        else pd.DataFrame()
+    )
+    ablation_time = (
+        pd.concat(nonempty_time_frames, ignore_index=True)
+        if nonempty_time_frames
+        else pd.DataFrame()
+    )
+    ablation_per_dataset = (
+        pd.concat(nonempty_per_dataset_frames, ignore_index=True)
+        if nonempty_per_dataset_frames
+        else pd.DataFrame()
+    )
     ablation_auc.to_csv(output_dir / "ablations.csv", index=False)
     ablation_auc.to_csv(output_dir / "direct_auc_ablations.csv", index=False)
     ablation_time.to_csv(output_dir / "time_ablations.csv", index=False)
@@ -638,77 +957,93 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
 
     memory_size_auc = pd.DataFrame()
     memory_size_time = pd.DataFrame()
-    if output_dir.resolve() == benchmark_dir.resolve():
-        ablation_raw = _completed(
-            benchmark_dir / "results_ablation.csv"
+    memory_size_warm_usage = pd.DataFrame()
+    original_names = {
+        "credit-g",
+        "credit-approval",
+        "diabetes",
+        "blood-transfusion-service-center",
+        "ilpd",
+        "wdbc",
+        "kc1",
+        "phoneme",
+    }
+    seven = benchmark.loc[
+        benchmark["method"].eq("warm_mem7")
+        & benchmark["dataset"].isin(original_names)
+    ].rename(columns={
+        "test_auc": "auc_seven",
+        "seconds": "seconds_seven",
+        "warm_start_used": "warm_used_seven",
+        "source_file": "source_file_seven",
+    })
+    twenty_six = benchmark.loc[
+        benchmark["method"].eq("warm_mem26")
+        & benchmark["dataset"].isin(original_names)
+    ].rename(columns={
+        "test_auc": "auc_twenty_six",
+        "seconds": "seconds_twenty_six",
+        "warm_start_used": "warm_used_twenty_six",
+        "source_file": "source_file_twenty_six",
+    })
+    memory_size_pairs = seven.merge(
+        twenty_six,
+        on=["dataset", "seed"],
+        how="inner",
+        suffixes=("_seven", "_twenty_six"),
+    )
+    if not memory_size_pairs.empty:
+        auc_diff = (
+            memory_size_pairs["auc_twenty_six"]
+            - memory_size_pairs["auc_seven"]
         )
-        cc18_raw = _completed(
-            benchmark_dir / "results_cc18.csv"
+        time_diff = (
+            memory_size_pairs["seconds_twenty_six"]
+            - memory_size_pairs["seconds_seven"]
         )
-        original_names = set(
-            _load_configured_original_names()
-        ) if False else {
-            "credit-g",
-            "credit-approval",
-            "diabetes",
-            "blood-transfusion-service-center",
-            "ilpd",
-            "wdbc",
-            "kc1",
-            "phoneme",
-        }
-        if not ablation_raw.empty and not cc18_raw.empty:
-            seven = ablation_raw.loc[
-                ablation_raw["method"].eq("autopilot_warm")
-                & ablation_raw["dataset"].isin(original_names),
-                ["dataset", "seed", "test_auc", "seconds"],
-            ].rename(columns={
-                "test_auc": "variant_auc",
-                "seconds": "variant_seconds",
+        memory_size_auc = pd.DataFrame([{
+            "paired_runs": len(memory_size_pairs),
+            "mean_auc_difference": float(auc_diff.mean()),
+            "auc_wins": int((auc_diff > 1e-12).sum()),
+            "auc_ties": int((auc_diff.abs() <= 1e-12).sum()),
+            "auc_losses": int((auc_diff < -1e-12).sum()),
+            "auc_wilcoxon_p": _wilcoxon_p(
+                memory_size_pairs["auc_twenty_six"],
+                memory_size_pairs["auc_seven"],
+            ),
+            "seven_source_files": "; ".join(
+                sorted(memory_size_pairs["source_file_seven"].unique())
+            ),
+            "twenty_six_source_files": "; ".join(
+                sorted(memory_size_pairs["source_file_twenty_six"].unique())
+            ),
+        }])
+        memory_size_time = pd.DataFrame([{
+            "paired_runs": len(memory_size_pairs),
+            "mean_time_difference": float(time_diff.mean()),
+            "median_time_difference": float(time_diff.median()),
+            "time_wilcoxon_p": _wilcoxon_p(
+                memory_size_pairs["seconds_twenty_six"],
+                memory_size_pairs["seconds_seven"],
+            ),
+            "timing_pass": "different passes",
+        }])
+        usage_rows = []
+        for label, column in (
+            ("warm_mem7", "warm_used_seven"),
+            ("warm_mem26", "warm_used_twenty_six"),
+        ):
+            usage = memory_size_pairs[column].astype(str).str.lower()
+            usage_rows.append({
+                "condition": label,
+                "paired_runs": len(memory_size_pairs),
+                "warm_start_used_true": int(usage.eq("true").sum()),
+                "warm_start_used_false": int(usage.eq("false").sum()),
+                "warm_start_used_unknown": int(
+                    len(usage) - usage.eq("true").sum() - usage.eq("false").sum()
+                ),
             })
-            twenty_six = cc18_raw.loc[
-                cc18_raw["method"].eq("autopilot_warm")
-                & cc18_raw["dataset"].isin(original_names),
-                ["dataset", "seed", "test_auc", "seconds"],
-            ].rename(columns={
-                "test_auc": "variant_auc",
-                "seconds": "variant_seconds",
-            })
-            paired = seven.merge(
-                twenty_six,
-                on=["dataset", "seed"],
-                suffixes=("_seven", "_twenty_six"),
-                how="inner",
-            )
-            if not paired.empty:
-                auc_diff = (
-                    paired["variant_auc_twenty_six"]
-                    - paired["variant_auc_seven"]
-                )
-                time_diff = (
-                    paired["variant_seconds_twenty_six"]
-                    - paired["variant_seconds_seven"]
-                )
-                memory_size_auc = pd.DataFrame([{
-                    "paired_runs": len(paired),
-                    "mean_auc_difference": float(auc_diff.mean()),
-                    "auc_wins": int((auc_diff > 1e-12).sum()),
-                    "auc_ties": int((auc_diff.abs() <= 1e-12).sum()),
-                    "auc_losses": int((auc_diff < -1e-12).sum()),
-                    "auc_wilcoxon_p": _wilcoxon_p(
-                        paired["variant_auc_twenty_six"],
-                        paired["variant_auc_seven"],
-                    ),
-                }])
-                memory_size_time = pd.DataFrame([{
-                    "paired_runs": len(paired),
-                    "mean_time_difference": float(time_diff.mean()),
-                    "median_time_difference": float(time_diff.median()),
-                    "time_wilcoxon_p": _wilcoxon_p(
-                        paired["variant_seconds_twenty_six"],
-                        paired["variant_seconds_seven"],
-                    ),
-                }])
+        memory_size_warm_usage = pd.DataFrame(usage_rows)
     memory_size_auc.to_csv(
         output_dir / "memory_size_auc.csv",
         index=False,
@@ -717,12 +1052,17 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
         output_dir / "memory_size_time.csv",
         index=False,
     )
+    memory_size_warm_usage.to_csv(
+        output_dir / "memory_size_warm_start_usage.csv",
+        index=False,
+    )
 
     warm_count_rows: list[dict[str, object]] = []
     used_only_auc_frames: list[pd.DataFrame] = []
     used_only_time_frames: list[pd.DataFrame] = []
     warm_methods = (
-        "autopilot_warm",
+        "warm_mem7",
+        "warm_mem26",
         "autopilot_warm_shuffled",
         "autopilot_warm_k2",
         "autopilot_warm_k4",
@@ -767,7 +1107,7 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
             on=["dataset", "seed"],
             how="inner",
         )
-        for baseline in ("autopilot", "autopilot_warm"):
+        for baseline in ("autopilot", "warm_mem26"):
             auc_frame, time_frame, _ = _paired_ablation(
                 used_subset,
                 variant,
@@ -799,34 +1139,34 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
         index=False,
     )
 
-    benchmark_root = PROJECT_ROOT / "benchmarks" / "v2"
     anytime_comparison_frames: list[pd.DataFrame] = []
     anytime_curves_frames: list[pd.DataFrame] = []
     variants = (
-        "autopilot_warm",
+        "warm_mem7",
+        "warm_mem26",
         "autopilot_warm_shuffled",
         "autopilot_warm_k2",
         "autopilot_warm_k4",
     )
     for left_method in variants:
-        for right_method in ("autopilot", "autopilot_warm"):
-            if left_method == "autopilot_warm" and right_method == "autopilot_warm":
+        for right_method in ("autopilot", "warm_mem26"):
+            if left_method == right_method:
                 continue
-            comparison, curves = _paired_anytime(
-                benchmark_root,
+            comparison, curves = _paired_anytime_from_rows(
+                benchmark,
                 left_method,
                 right_method,
-                False,
             )
             if not comparison.empty:
                 comparison["scope"] = "all_runs"
                 anytime_comparison_frames.append(comparison)
-            anytime_curves_frames.append(curves)
+            if not curves.empty:
+                anytime_curves_frames.append(curves)
 
     for left_method in ("autopilot_warm_k2", "autopilot_warm_k4"):
-        for right_method in ("autopilot", "autopilot_warm"):
-            comparison, curves = _paired_anytime(
-                benchmark_root,
+        for right_method in ("autopilot", "warm_mem26"):
+            comparison, curves = _paired_anytime_from_rows(
+                benchmark,
                 left_method,
                 right_method,
                 True,
@@ -834,7 +1174,8 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
             if not comparison.empty:
                 comparison["scope"] = "warm_start_used_only"
                 anytime_comparison_frames.append(comparison)
-            anytime_curves_frames.append(curves)
+            if not curves.empty:
+                anytime_curves_frames.append(curves)
 
     anytime_comparison = (
         pd.concat(anytime_comparison_frames, ignore_index=True)
@@ -854,6 +1195,11 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
         if anytime_curves_frames
         else pd.DataFrame()
     )
+    if not anytime_curves.empty:
+        anytime_curves = anytime_curves.drop_duplicates(
+            subset=["dataset", "seed", "method", "trials", "source_file"],
+            keep="last",
+        )
     anytime_comparison.to_csv(
         output_dir / "anytime_comparisons.csv",
         index=False,
@@ -862,6 +1208,57 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
         output_dir / "anytime_curves.csv",
         index=False,
     )
+
+    memory_anytime_comparison, memory_anytime_curves = (
+        _paired_anytime_from_rows(
+            benchmark.loc[benchmark["dataset"].isin(original_names)],
+            "warm_mem26",
+            "warm_mem7",
+        )
+    )
+    if memory_anytime_comparison.empty:
+        memory_anytime_comparison = pd.DataFrame(
+            columns=[
+                "trials",
+                "left_method",
+                "right_method",
+                "paired_runs",
+                "mean_difference",
+                "wilcoxon_p",
+                "holm_wilcoxon_p",
+                "scope",
+            ]
+        )
+    if memory_anytime_curves.empty:
+        memory_anytime_curves = pd.DataFrame(
+            columns=[
+                "dataset",
+                "seed",
+                "method",
+                "trials",
+                "best_cv",
+                "source_file",
+            ]
+        )
+    if not memory_anytime_comparison.empty:
+        memory_anytime_comparison["holm_wilcoxon_p"] = _holm_adjust(
+            memory_anytime_comparison,
+            "wilcoxon_p",
+        )
+        memory_anytime_comparison["scope"] = "original_8_7_vs_26"
+    memory_anytime_comparison.to_csv(
+        output_dir / "memory_size_anytime_comparisons.csv",
+        index=False,
+    )
+    memory_anytime_curves.to_csv(
+        output_dir / "memory_size_anytime_curves.csv",
+        index=False,
+    )
+    memory_history_note = ""
+    if not seven.empty and memory_anytime_comparison.empty:
+        memory_history_note = "7-dataset per-run history was overwritten"
+    elif seven.empty:
+        memory_history_note = "No 7-dataset warm rows were provided"
 
     if plt is not None:
         if not per_dataset.empty:
@@ -930,7 +1327,8 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
             fig, ax = plt.subplots(figsize=(10, 5))
             for method in (
                 "autopilot",
-                "autopilot_warm",
+                "warm_mem7",
+                "warm_mem26",
                 "autopilot_warm_shuffled",
                 "autopilot_warm_k2",
                 "autopilot_warm_k4",
@@ -959,13 +1357,53 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
             fig.savefig(output_dir / "anytime_curves.png", dpi=150)
             plt.close(fig)
 
+        if not memory_anytime_curves.empty:
+            fig, ax = plt.subplots(figsize=(10, 5))
+            for method, group in memory_anytime_curves.groupby("method"):
+                means = (
+                    group.groupby("trials", as_index=False)["best_cv"]
+                    .mean()
+                    .sort_values("trials")
+                )
+                ax.plot(
+                    means["trials"],
+                    means["best_cv"],
+                    marker="o",
+                    label=method,
+                )
+            ax.set_xlabel("Tuning trials")
+            ax.set_ylabel("Best paired CV ROC-AUC")
+            ax.set_title("Original 8: 7-dataset vs 26-dataset warm memory")
+            ax.legend()
+            fig.tight_layout()
+            fig.savefig(
+                output_dir / "memory_size_anytime_curves.png",
+                dpi=150,
+            )
+            plt.close(fig)
+
     included = int(len(new))
     completed_by_status = len(new)
+    warm_plain_rows = (
+        ablation_auc.loc[
+            ablation_auc["variant"].eq("warm_mem26")
+            & ablation_auc["baseline"].eq("autopilot"),
+            "paired_runs",
+        ]
+        if {"variant", "baseline", "paired_runs"}.issubset(ablation_auc.columns)
+        else pd.Series(dtype="int64")
+    )
+    warm_plain_pairs = (
+        int(warm_plain_rows.iloc[0]) if not warm_plain_rows.empty else 0
+    )
+    source_files = sorted(new["source_file"].dropna().unique()) if not new.empty else []
     lines = [
-        "# Phase 7 benchmark summary",
+        "# Benchmark analysis summary",
         "",
         f"- Completed benchmark runs included: **{included}**",
         f"- Completed status rows: **{completed_by_status}**",
+        f"- Input result files: **{'; '.join(source_files)}**",
+        f"- `warm_mem26` vs plain paired `(dataset, seed)` rows: **{warm_plain_pairs}**",
         f"- Common (dataset, seed) pairs shared by every method: **{len(common_pairs)}**",
         "",
         "## Paired mean test ROC-AUC",
@@ -973,6 +1411,8 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
         _markdown_table(mean_auc),
         "",
         "## All available runs (not paired)",
+        "",
+        "Warning: methods can cover different dataset sets; use the `datasets` column to assess coverage. These means are not directly comparable across methods with different coverage.",
         "",
         _markdown_table(all_available_auc),
         "",
@@ -1024,6 +1464,12 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
             "",
             _markdown_table(memory_size_time),
             "",
+            _markdown_table(memory_size_warm_usage),
+            "",
+            _markdown_table(memory_anytime_comparison),
+            "",
+            memory_history_note,
+            "",
             "## Anytime curves",
             "",
             _markdown_table(anytime_comparison),
@@ -1034,6 +1480,9 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
             "- Duplicate benchmark rows are ignored; only the latest completed `(dataset, seed, method)` row is used.",
             "- Paired mean AUC, per-dataset AUC, ranks, win/tie/loss, and Wilcoxon use only the common pairs with all methods.",
             "- Direct ablations compare warm/planner against plain only on shared `(dataset, seed)` pairs.",
+            "- Warm rows from `results_ablation.csv` and `results_cc18.csv` remain separate conditions (`warm_mem7` and `warm_mem26`).",
+            "- Time is labelled `same pass` only when paired rows are interleaved for the same dataset/seed in one results file; all other timing comparisons are `different passes`.",
+            "- Times from different passes may differ because of machine load.",
             "- Negative time differences mean the variant was faster than plain.",
             "- Missing datasets, seeds, or methods are omitted from paired comparisons.",
             "- Higher test ROC-AUC and lower mean rank are better.",
@@ -1048,6 +1497,13 @@ def analyze(results_path: Path, output_dir: Path) -> dict[str, object]:
         "mean_auc": mean_auc,
         "rank_table": rank_table,
         "comparisons": comparisons_frame,
+        "warm_mem26_plain_pairs": warm_plain_pairs,
+        "memory_size_pairs": len(memory_size_pairs),
+        "memory_size_anytime_pairs": (
+            int(memory_anytime_comparison["paired_runs"].max())
+            if not memory_anytime_comparison.empty
+            else 0
+        ),
     }
 
 
@@ -1055,8 +1511,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--results-file",
+        nargs="+",
         type=Path,
-        default=NEW_RESULTS,
+        default=[NEW_RESULTS],
+        help="One or more benchmark results CSV files",
     )
     parser.add_argument(
         "--output-dir",
@@ -1064,17 +1522,16 @@ def main(argv: list[str] | None = None) -> int:
         default=OUTPUT_DIR,
     )
     arguments = parser.parse_args(argv)
-    results_path = (
-        arguments.results_file
-        if arguments.results_file.is_absolute()
-        else PROJECT_ROOT / arguments.results_file
-    )
+    results_paths = [
+        path if path.is_absolute() else PROJECT_ROOT / path
+        for path in arguments.results_file
+    ]
     output_dir = (
         arguments.output_dir
         if arguments.output_dir.is_absolute()
         else PROJECT_ROOT / arguments.output_dir
     )
-    summary = analyze(results_path, output_dir)
+    summary = analyze(results_paths, output_dir)
     print(
         f"Wrote Phase 7 analysis for "
         f"{summary['included_runs']} completed runs to {output_dir}"

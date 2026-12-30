@@ -431,6 +431,14 @@ and do not stop other runs. Use `--datasets`, `--seeds`, `--methods`,
 `--max-trials`, `--time-budget`, and `--per-run-timeout` to narrow or configure
 the run.
 
+Run details are isolated by result-file stem:
+`benchmarks/v2/runs/<results-file-stem>/<dataset>/<seed>/<method>/run.json`.
+Smoke results are isolated under `benchmarks/v2/smoke/runs/<results-file-stem>/`.
+For warm runs, `--memory-results-file` selects one or more completed autopilot
+result files; each donor file is read from its matching per-file run-details
+folder. The CC18 config defaults to `results_ablation.csv` (the original eight)
+and `results_cc18.csv` (the 19 added datasets) as memory sources.
+
 The smoke run must use the ignored `benchmarks/v2/smoke/` folder and must not
 be committed:
 
@@ -459,10 +467,9 @@ test protocol:
 - `autopilot_warm_k2` and `autopilot_warm_k4`: seeded selection of only 2 or 4
   other-dataset memory sources.
 
-All Phase 8 methods use saved rerun run details for real tuned configurations,
-save per-trial Optuna history, and write to
-`benchmarks/v2/results_ablation.csv`. Warm memory summaries are printed per run;
-held-out datasets are excluded.
+All Phase 8 methods use saved run details for real tuned configurations, save
+per-trial Optuna history, and write to `benchmarks/v2/results_ablation.csv`.
+Warm memory summaries are printed per run; held-out datasets are excluded.
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\run_benchmark_v2.py `
@@ -471,6 +478,26 @@ held-out datasets are excluded.
   --max-trials 20 --time-budget 900 --per-run-timeout 1800
 .\.venv\Scripts\python.exe scripts\analyze_benchmark_v2.py
 ```
+
+For multi-file analysis, pass result files from different conditions together.
+Warm rows are kept distinct as `warm_mem7` from `results_ablation.csv` and
+`warm_mem26` from `results_cc18.csv`; the latter is compared with plain on all
+27 datasets. To run a timing-only warm pass with the existing 26-dataset memory:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_benchmark_v2.py `
+  --config configs\benchmark_cc18.yaml --seeds 0 1 2 `
+  --methods autopilot_warm --results-file benchmarks\v2\results_timing.csv `
+  --memory-results-file benchmarks\v2\results_ablation.csv benchmarks\v2\results_cc18.csv `
+  --max-trials 20 --time-budget 900 --per-run-timeout 1800
+.\.venv\Scripts\python.exe scripts\analyze_benchmark_v2.py `
+  --results-file benchmarks\v2\results_cc18.csv benchmarks\v2\results_ablation.csv benchmarks\v2\results_timing.csv
+```
+
+Analysis labels runtime pairs as `same pass` only when methods were interleaved
+for the same dataset/seed in one results file and have the same runner command
+ID; legacy rows without command IDs use their interleaved row group. All other
+timing comparisons are `different passes`.
 
 ## Frozen results and reproducibility
 

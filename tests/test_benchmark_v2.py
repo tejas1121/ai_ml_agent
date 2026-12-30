@@ -96,6 +96,117 @@ def test_legitimate_no_tuned_configs_are_skipped(tmp_path: Path, monkeypatch):
     assert "no tuning improved" in skipped[0]
 
 
+def test_memory_uses_per_results_file_run_details_without_overwriting(
+    tmp_path: Path,
+    monkeypatch,
+):
+    benchmark_dir = tmp_path / "benchmarks" / "v2"
+    benchmark_dir.mkdir(parents=True)
+    monkeypatch.setattr(run_benchmark_v2, "OUTPUT_DIR", benchmark_dir)
+    datasets = ["heldout", "d1", "d2", "d3", "d4"]
+    monkeypatch.setattr(
+        run_benchmark_v2,
+        "_load_config",
+        lambda: {"datasets": datasets},
+    )
+    source_files = {
+        "results_ablation.csv": ["heldout", "d1", "d2"],
+        "results_cc18.csv": ["d3", "d4"],
+    }
+    results_paths = []
+    for name, source_datasets in source_files.items():
+        results_file = benchmark_dir / name
+        results_paths.append(results_file)
+        pd.DataFrame(
+            [
+                {
+                    "dataset": dataset,
+                    "seed": 0,
+                    "method": "autopilot",
+                    "test_auc": 0.8,
+                    "status": "completed",
+                }
+                for dataset in source_datasets
+            ]
+        ).to_csv(results_file, index=False)
+
+    saved_hashes: list[str] = []
+    monkeypatch.setattr(
+        run_benchmark_v2.autopilot_meta,
+        "save_autopilot_run",
+        lambda metadata, models, db_path=None: saved_hashes.append(
+            metadata["dataset_hash"]
+        ),
+    )
+    for name, source_datasets in source_files.items():
+        for dataset in source_datasets:
+            run_file = (
+                benchmark_dir
+                / "runs"
+                / Path(name).stem
+                / dataset
+                / "0"
+                / "autopilot"
+                / "run.json"
+            )
+            run_file.parent.mkdir(parents=True)
+            run_file.write_text(
+                json.dumps({
+                    "dataset": dataset,
+                    "seed": 0,
+                    "method": "autopilot",
+                    "results_file_stem": Path(name).stem,
+                    "test_auc": 0.8,
+                    "meta_features": {
+                        "dataset_hash": f"{dataset}-namespaced",
+                        "features": [1.0] * 8,
+                        "task_type": "binary",
+                        "n_classes": 2,
+                    },
+                    "memory_models": [{
+                        "model_family": "logistic",
+                        "cv_score": 0.8,
+                        "best_parameters": {"C": 1.0},
+                    }],
+                }),
+                encoding="utf-8",
+            )
+
+    legacy_run = (
+        benchmark_dir / "runs" / "d1" / "0" / "autopilot" / "run.json"
+    )
+    legacy_run.parent.mkdir(parents=True)
+    legacy_run.write_text('{"dataset_hash": "legacy"}', encoding="utf-8")
+    legacy_memory = benchmark_dir / "memory" / "heldout" / "memory.db"
+    legacy_memory.parent.mkdir(parents=True)
+    legacy_memory.write_text("preserve", encoding="utf-8")
+
+    first_path, datasets_in_memory, _, _ = (
+        run_benchmark_v2._prepare_leave_one_out_memory(
+            "heldout",
+            [0],
+            memory_results_files=results_paths,
+        )
+    )
+    second_path, _, _, _ = run_benchmark_v2._prepare_leave_one_out_memory(
+        "heldout",
+        [0],
+        memory_results_files=results_paths,
+    )
+
+    assert datasets_in_memory == ["d1", "d2", "d3", "d4"]
+    assert set(saved_hashes) == {
+        "d1-namespaced",
+        "d2-namespaced",
+        "d3-namespaced",
+        "d4-namespaced",
+    }
+    assert first_path != second_path
+    assert "results_ablation" in first_path.parts
+    assert legacy_run.read_text(encoding="utf-8") == '{"dataset_hash": "legacy"}'
+    assert legacy_memory.read_text(encoding="utf-8") == "preserve"
+
+
 def test_smoke_results_isolate_run_details(monkeypatch, tmp_path: Path):
     captured = {}
 
@@ -115,6 +226,10 @@ def test_smoke_results_isolate_run_details(monkeypatch, tmp_path: Path):
 
     monkeypatch.setattr(run_benchmark_v2.subprocess, "run", fake_run)
 
+    memory_sources = [
+        tmp_path / "benchmarks" / "v2" / "results_ablation.csv",
+        tmp_path / "benchmarks" / "v2" / "results_cc18.csv",
+    ]
     run_benchmark_v2._run_subprocess(
         "tiny",
         0,
@@ -125,12 +240,45 @@ def test_smoke_results_isolate_run_details(monkeypatch, tmp_path: Path):
         1800,
         "configs/benchmark_cc18.yaml",
         tmp_path / "benchmarks" / "v2" / "smoke" / "runs",
+        memory_sources,
+        "pass-123",
     )
 
     assert "--run-details-dir" in captured["command"]
     index = captured["command"].index("--run-details-dir")
     assert captured["command"][index + 1].replace("\\", "/").endswith(
         "benchmarks/v2/smoke/runs"
+    )
+    memory_index = captured["command"].index("--memory-results-file")
+    assert captured["command"][memory_index + 1:memory_index + 3] == [
+        str(path) for path in memory_sources
+    ]
+    assert captured["command"][
+        captured["command"].index("--benchmark-pass-id") + 1
+    ] == "pass-123"
+
+
+def test_run_details_directory_is_scoped_to_results_file(
+    tmp_path: Path,
+    monkeypatch,
+):
+    benchmark_dir = tmp_path / "benchmarks" / "v2"
+    monkeypatch.setattr(run_benchmark_v2, "OUTPUT_DIR", benchmark_dir)
+    ablation = benchmark_dir / "results_ablation.csv"
+    cc18 = benchmark_dir / "results_cc18.csv"
+    smoke = benchmark_dir / "smoke" / "results.csv"
+
+    assert run_benchmark_v2._run_details_directory(ablation) == (
+        benchmark_dir / "runs" / "results_ablation"
+    )
+    assert run_benchmark_v2._run_details_directory(cc18) == (
+        benchmark_dir / "runs" / "results_cc18"
+    )
+    assert run_benchmark_v2._run_details_directory(ablation) != (
+        run_benchmark_v2._run_details_directory(cc18)
+    )
+    assert run_benchmark_v2._run_details_directory(smoke) == (
+        benchmark_dir / "smoke" / "runs" / "results"
     )
 
 
@@ -342,11 +490,23 @@ def test_planner_run_json_saves_full_planner_details(
         max_trials=1,
         time_budget=10,
         seeds=[0],
+        run_details_dir=output_dir / "runs" / "results_cc18",
+        benchmark_pass_id="pass-123",
     )
 
     assert result["status"] == "completed"
-    run_file = output_dir / "runs" / "tiny" / "0" / "autopilot_planner" / "run.json"
+    run_file = (
+        output_dir
+        / "runs"
+        / "results_cc18"
+        / "tiny"
+        / "0"
+        / "autopilot_planner"
+        / "run.json"
+    )
     details = json.loads(run_file.read_text(encoding="utf-8"))
+    assert details["results_file_stem"] == "results_cc18"
+    assert details["benchmark_pass_id"] == "pass-123"
     assert details["planner"]["enabled"] is True
     assert details["planner"]["attempts"][0]["status"] == "duplicate"
     assert details["planner"]["llm_calls"] == 3
@@ -1003,7 +1163,7 @@ def test_latest_completed_rows_drive_direct_ablations(
     tmp_path: Path,
     monkeypatch,
 ):
-    results = tmp_path / "results.csv"
+    results = tmp_path / "results_cc18.csv"
     rows = []
     for seed in (0, 1):
         rows.extend([
@@ -1091,30 +1251,28 @@ def test_latest_completed_rows_drive_direct_ablations(
         "seconds": 70,
         "selected_model": "warm-ablation-latest",
     })
-    pd.DataFrame([ablation_row]).to_csv(
-        output / "results_ablation.csv",
-        index=False,
-    )
-    analyze(results, output)
+    ablation_file = output / "results_ablation.csv"
+    pd.DataFrame([ablation_row]).to_csv(ablation_file, index=False)
+    analyze([results, ablation_file], output)
 
     auc = pd.read_csv(output / "direct_auc_ablations.csv")
-    warm_auc = auc.loc[auc["variant"].eq("autopilot_warm")].iloc[0]
+    warm_auc = auc.loc[auc["variant"].eq("warm_mem26")].iloc[0]
     assert warm_auc["paired_runs"] == 2
     assert warm_auc["auc_wins"] == 1
     assert warm_auc["auc_losses"] == 1
-    assert abs(warm_auc["mean_auc_difference"]) < 1e-12
+    assert abs(warm_auc["mean_auc_difference"] + 0.025) < 1e-12
 
     timing = pd.read_csv(output / "direct_time_ablations.csv")
-    warm_time = timing.loc[timing["variant"].eq("autopilot_warm")].iloc[0]
+    warm_time = timing.loc[timing["variant"].eq("warm_mem26")].iloc[0]
     assert warm_time["paired_runs"] == 2
-    assert warm_time["variant_median_seconds"] == 135.0
+    assert warm_time["variant_median_seconds"] == 140.0
     assert warm_time["baseline_median_seconds"] == 100.0
     assert warm_time["faster_count"] == 1
     assert warm_time["slower_count"] == 1
 
     joined = pd.read_csv(output / "joined_results.csv")
     warm_rows = joined.loc[
-        joined["method"].eq("autopilot_warm"),
+        joined["method"].eq("warm_mem26"),
         ["dataset", "seed", "test_auc"],
     ]
     assert len(warm_rows) == 2
@@ -1122,4 +1280,194 @@ def test_latest_completed_rows_drive_direct_ablations(
         warm_rows["seed"].eq(0),
         "test_auc",
     ].iloc[0]
-    assert latest == 0.90
+    assert latest == 0.85
+    assert len(joined.loc[joined["method"].eq("warm_mem7")]) == 1
+
+
+def test_multi_file_analysis_keeps_memory_conditions_and_passes_separate(
+    tmp_path: Path,
+    monkeypatch,
+):
+    original = [
+        "credit-g",
+        "credit-approval",
+        "diabetes",
+        "blood-transfusion-service-center",
+        "ilpd",
+        "wdbc",
+        "kc1",
+        "phoneme",
+    ]
+    expanded = [f"new-{index}" for index in range(19)]
+    ablation_rows = []
+    for dataset in original:
+        for seed in range(3):
+            common = {
+                "dataset": dataset,
+                "seed": seed,
+                "test_auc": 0.80,
+                "seconds": 100 + seed,
+                "status": "completed",
+                "warm_start_used": "",
+            }
+            ablation_rows.append({**common, "method": "autopilot"})
+            ablation_rows.append({
+                **common,
+                "method": "autopilot_warm",
+                "test_auc": 0.81,
+                "seconds": 120 + seed,
+                "warm_start_used": "true",
+            })
+
+    cc18_rows = []
+    for dataset in expanded:
+        for seed in range(3):
+            cc18_rows.append({
+                "dataset": dataset,
+                "seed": seed,
+                "method": "autopilot",
+                "test_auc": 0.82,
+                "seconds": 130 + seed,
+                "status": "completed",
+                "warm_start_used": "",
+            })
+    for dataset in original + expanded:
+        for seed in range(3):
+            cc18_rows.append({
+                "dataset": dataset,
+                "seed": seed,
+                "method": "autopilot_warm",
+                "test_auc": 0.83,
+                "seconds": 150 + seed,
+                "status": "completed",
+                "warm_start_used": "true",
+            })
+
+    ablation_file = tmp_path / "results_ablation.csv"
+    cc18_file = tmp_path / "results_cc18.csv"
+    pd.DataFrame(ablation_rows).to_csv(ablation_file, index=False)
+    pd.DataFrame(cc18_rows).to_csv(cc18_file, index=False)
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    for name in ("agent_results.csv", "zoo_results.csv", "baselines.csv"):
+        pd.DataFrame(
+            columns=["dataset", "seed", "method", "test_auc"]
+        ).to_csv(stage_dir / name, index=False)
+    monkeypatch.setattr(
+        "scripts.analyze_benchmark_v2.FROZEN_DIR",
+        stage_dir,
+    )
+
+    output = tmp_path / "analysis"
+    from scripts.analyze_benchmark_v2 import main
+
+    main([
+        "--results-file",
+        str(cc18_file),
+        str(ablation_file),
+        "--output-dir",
+        str(output),
+    ])
+
+    joined = pd.read_csv(output / "joined_results.csv")
+    assert len(joined.loc[joined["method"].eq("autopilot")]) == 81
+    assert len(joined.loc[joined["method"].eq("warm_mem7")]) == 24
+    assert len(joined.loc[joined["method"].eq("warm_mem26")]) == 81
+    assert joined["source_file"].str.contains("results_ablation.csv").any()
+    assert joined["source_file"].str.contains("results_cc18.csv").any()
+    auc = pd.read_csv(output / "direct_auc_ablations.csv")
+    warm26_auc = auc.loc[
+        auc["variant"].eq("warm_mem26")
+        & auc["baseline"].eq("autopilot")
+    ].iloc[0]
+    assert warm26_auc["paired_runs"] == 81
+    assert pd.read_csv(output / "memory_size_auc.csv").iloc[0][
+        "paired_runs"
+    ] == 24
+
+    timing = pd.read_csv(output / "direct_time_ablations.csv")
+    warm7_time = timing.loc[
+        timing["variant"].eq("warm_mem7")
+        & timing["baseline"].eq("autopilot")
+    ].iloc[0]
+    warm26_time = timing.loc[
+        timing["variant"].eq("warm_mem26")
+        & timing["baseline"].eq("autopilot")
+    ].iloc[0]
+    assert warm7_time["timing_pass"] == "same pass"
+    assert warm7_time["same_pass_pairs"] == 24
+    assert warm26_time["timing_pass"] == "different passes"
+    assert warm26_time["different_pass_pairs"] == 81
+
+    usage = pd.read_csv(output / "memory_size_warm_start_usage.csv")
+    assert set(usage["condition"]) == {"warm_mem7", "warm_mem26"}
+    assert set(usage["paired_runs"]) == {24}
+
+    available = pd.read_csv(output / "all_available_mean_auc.csv")
+    autopilot_coverage = available.loc[
+        available["method"].eq("autopilot"), "datasets"
+    ].iloc[0]
+    assert autopilot_coverage == 27
+    summary_text = (output / "summary.md").read_text(encoding="utf-8")
+    assert "methods can cover different dataset sets" in summary_text
+    assert "7-dataset per-run history was overwritten" in summary_text
+    assert len(pd.read_csv(output / "memory_size_anytime_comparisons.csv")) == 0
+
+
+def test_result_loader_keeps_latest_completed_per_file_and_source(
+    tmp_path: Path,
+):
+    from scripts.analyze_benchmark_v2 import _benchmark_results
+
+    result_file = tmp_path / "results.csv"
+    rows = [
+        {"dataset": "tiny", "seed": 0, "method": "autopilot",
+         "test_auc": 0.7, "status": "completed"},
+        {"dataset": "tiny", "seed": 0, "method": "autopilot",
+         "test_auc": 0.9, "status": "completed"},
+        {"dataset": "tiny", "seed": 0, "method": "autopilot",
+         "test_auc": "", "status": "failed"},
+    ]
+    pd.DataFrame(rows).to_csv(result_file, index=False)
+
+    loaded = _benchmark_results([result_file])
+
+    assert len(loaded) == 1
+    assert loaded.iloc[0]["test_auc"] == 0.9
+    assert loaded.iloc[0]["source_file"] == str(result_file.resolve())
+
+
+def test_time_is_not_same_pass_when_command_ids_differ():
+    from scripts.analyze_benchmark_v2 import _paired_ablation
+
+    frame = pd.DataFrame([
+        {
+            "dataset": "tiny",
+            "seed": 0,
+            "method": "warm_mem26",
+            "test_auc": 0.82,
+            "seconds": 2,
+            "source_file": "results.csv",
+            "_pass_group": 0,
+            "benchmark_pass_id": "command-a",
+        },
+        {
+            "dataset": "tiny",
+            "seed": 0,
+            "method": "autopilot",
+            "test_auc": 0.80,
+            "seconds": 1,
+            "source_file": "results.csv",
+            "_pass_group": 0,
+            "benchmark_pass_id": "command-b",
+        },
+    ])
+
+    _, timing, _ = _paired_ablation(
+        frame,
+        "warm_mem26",
+        "autopilot",
+    )
+
+    assert timing.iloc[0]["timing_pass"] == "different passes"
+    assert timing.iloc[0]["different_pass_pairs"] == 1

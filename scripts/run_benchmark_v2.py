@@ -11,9 +11,10 @@ import subprocess
 import sys
 import time
 import traceback
+import uuid
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import pandas as pd
 import requests
@@ -53,6 +54,7 @@ RESULT_COLUMNS = (
     "warm_start_used",
     "warm_memory_skipped",
     "tuning_stop_reason",
+    "benchmark_pass_id",
     "status",
     "error",
 )
@@ -86,6 +88,28 @@ PHASE7_UPGRADED_RESULT_COLUMNS = (
 )
 OUTPUT_DIR = PROJECT_ROOT / "benchmarks" / "v2"
 RESULTS_FILE = OUTPUT_DIR / "results.csv"
+
+
+def _resolve_project_path(path: str | Path) -> Path:
+    selected = Path(path)
+    return selected if selected.is_absolute() else PROJECT_ROOT / selected
+
+
+def _run_details_directory(results_path: str | Path) -> Path:
+    csv_path = _resolve_project_path(results_path)
+    smoke_dir = (OUTPUT_DIR / "smoke").resolve()
+    if csv_path.resolve().is_relative_to(smoke_dir):
+        return csv_path.parent / "runs" / csv_path.stem
+    if csv_path.parent.resolve() == OUTPUT_DIR.resolve():
+        return OUTPUT_DIR / "runs" / csv_path.stem
+    return csv_path.parent / "runs" / csv_path.stem
+
+
+def _legacy_run_details_directory(results_path: str | Path) -> Path:
+    csv_path = _resolve_project_path(results_path)
+    if csv_path.parent.resolve() == OUTPUT_DIR.resolve():
+        return OUTPUT_DIR / "runs"
+    return csv_path.parent / "runs"
 
 
 def _upgrade_results_header(csv_path: Path) -> bool:
@@ -265,51 +289,179 @@ def _prepare_leave_one_out_memory(
     seeds: list[int],
     method: str = "autopilot_warm",
     config_path: str | Path | None = None,
+    memory_results_files: Sequence[str | Path] | None = None,
 ) -> tuple[Path, list[str], dict[str, int], list[str]]:
-    memory_dir = OUTPUT_DIR / "memory" / dataset
+    details_scope = (
+        Path(memory_results_files[0]).stem
+        if memory_results_files
+        else "legacy"
+    )
+    memory_dir = (
+        OUTPUT_DIR
+        / "memory"
+        / details_scope
+        / dataset
+        / method
+        / f"seeds-{'-'.join(str(seed) for seed in seeds)}"
+        / uuid.uuid4().hex
+    )
     memory_dir.mkdir(parents=True, exist_ok=True)
     memory_path = memory_dir / "memory.db"
-    if memory_path.exists():
-        memory_path.unlink()
 
     config = _load_config(config_path) if config_path is not None else _load_config()
-    rerun_path = OUTPUT_DIR / "results_rerun.csv"
-    rerun_pairs: set[tuple[str, int]] = set()
-    if rerun_path.is_file():
-        with rerun_path.open("r", newline="", encoding="utf-8") as rerun_file:
-            rerun_rows = csv.DictReader(rerun_file)
-            for row in rerun_rows:
-                if row.get("status") == "completed" and row.get("method") == "autopilot":
-                    rerun_pairs.add((row["dataset"], int(row["seed"])))
-
-    eligible_datasets: list[str] = []
     expanded_config = bool(
         config_path is not None
         and str(config_path).endswith("benchmark_cc18.yaml")
     )
     missing_run_details: list[str] = []
-    for other_dataset in config["datasets"]:
-        if other_dataset == dataset:
-            continue
-        run_dir = OUTPUT_DIR / "runs" / other_dataset
-        if expanded_config:
-            complete = True
-            for seed in seeds:
-                run_file = run_dir / str(seed) / "autopilot" / "run.json"
-                if not run_file.is_file():
-                    complete = False
-                    missing_run_details.append(
-                        f"{other_dataset}/seed={seed}"
+    runs_by_pair: dict[
+        tuple[str, int],
+        tuple[dict[str, Any], Path],
+    ] = {}
+
+    if memory_results_files:
+        ordered_sources: list[tuple[int, int, Path, dict[tuple[str, int], dict[str, str]]]] = []
+        for source_index, source in enumerate(memory_results_files):
+            source_path = _resolve_project_path(source)
+            if not source_path.is_file():
+                continue
+            latest_rows: dict[tuple[str, int], dict[str, str]] = {}
+            with source_path.open(
+                "r",
+                newline="",
+                encoding="utf-8",
+            ) as source_file:
+                for row in csv.DictReader(source_file):
+                    if row.get("status") != "completed" or row.get("method") != "autopilot":
+                        continue
+                    try:
+                        key = (row["dataset"], int(row["seed"]))
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    latest_rows[key] = row
+            ordered_sources.append((
+                source_path.stat().st_mtime_ns,
+                source_index,
+                source_path,
+                latest_rows,
+            ))
+
+        for _, _, source_path, latest_rows in sorted(ordered_sources):
+            namespaced_root = _run_details_directory(source_path)
+            legacy_root = _legacy_run_details_directory(source_path)
+            for key, row in latest_rows.items():
+                if key[1] not in seeds:
+                    continue
+                details_path = (
+                    namespaced_root
+                    / key[0]
+                    / str(key[1])
+                    / "autopilot"
+                    / "run.json"
+                )
+                if not details_path.is_file():
+                    details_path = (
+                        legacy_root
+                        / key[0]
+                        / str(key[1])
+                        / "autopilot"
+                        / "run.json"
                     )
-            if complete:
-                eligible_datasets.append(other_dataset)
-        else:
-            if any(
-                (other_dataset, int(run_file.parent.parent.name)) in rerun_pairs
-                for run_file in run_dir.glob("*/autopilot/run.json")
-                if run_file.parent.parent.name.isdigit()
-            ):
-                eligible_datasets.append(other_dataset)
+                if not details_path.is_file():
+                    continue
+                try:
+                    details = json.loads(details_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if (
+                    details.get("dataset", key[0]) != key[0]
+                    or details.get("method", "autopilot") != "autopilot"
+                ):
+                    continue
+                try:
+                    if int(details.get("seed", key[1])) != key[1]:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                source_stem = details.get("results_file_stem")
+                if source_stem and source_stem != source_path.stem:
+                    continue
+                try:
+                    expected_auc = float(row["test_auc"])
+                    saved_auc = float(details["test_auc"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if abs(expected_auc - saved_auc) > 1e-12:
+                    continue
+                runs_by_pair[key] = (details, details_path)
+
+        eligible_datasets = [
+            other_dataset
+            for other_dataset in config["datasets"]
+            if other_dataset != dataset
+            and any(
+                (other_dataset, seed) in runs_by_pair
+                for seed in seeds
+            )
+        ]
+        if expanded_config:
+            for other_dataset in config["datasets"]:
+                if other_dataset == dataset:
+                    continue
+                for seed in seeds:
+                    if (other_dataset, seed) not in runs_by_pair:
+                        missing_run_details.append(
+                            f"{other_dataset}/seed={seed}"
+                        )
+    else:
+        rerun_path = OUTPUT_DIR / "results_rerun.csv"
+        rerun_pairs: set[tuple[str, int]] = set()
+        if rerun_path.is_file():
+            with rerun_path.open("r", newline="", encoding="utf-8") as rerun_file:
+                for row in csv.DictReader(rerun_file):
+                    if row.get("status") == "completed" and row.get("method") == "autopilot":
+                        try:
+                            rerun_pairs.add((row["dataset"], int(row["seed"])))
+                        except (KeyError, TypeError, ValueError):
+                            continue
+
+        eligible_datasets = []
+        for other_dataset in config["datasets"]:
+            if other_dataset == dataset:
+                continue
+            run_dir = OUTPUT_DIR / "runs" / other_dataset
+            if expanded_config:
+                complete = True
+                for seed in seeds:
+                    run_file = run_dir / str(seed) / "autopilot" / "run.json"
+                    if not run_file.is_file():
+                        complete = False
+                        missing_run_details.append(
+                            f"{other_dataset}/seed={seed}"
+                        )
+                if complete:
+                    eligible_datasets.append(other_dataset)
+            else:
+                if any(
+                    (other_dataset, int(run_file.parent.parent.name)) in rerun_pairs
+                    for run_file in run_dir.glob("*/autopilot/run.json")
+                    if run_file.parent.parent.name.isdigit()
+                ):
+                    eligible_datasets.append(other_dataset)
+        for other_dataset in eligible_datasets:
+            run_dir = OUTPUT_DIR / "runs" / other_dataset
+            for run_file in sorted(run_dir.glob("*/autopilot/run.json")):
+                try:
+                    seed = int(run_file.parent.parent.name)
+                except (TypeError, ValueError):
+                    continue
+                if not expanded_config and (other_dataset, seed) not in rerun_pairs:
+                    continue
+                try:
+                    details = json.loads(run_file.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                runs_by_pair[(other_dataset, seed)] = (details, run_file)
 
     if expanded_config and missing_run_details:
         raise RuntimeError(
@@ -333,21 +485,11 @@ def _prepare_leave_one_out_memory(
     tuned_config_count = 0
     skipped_entries: list[str] = []
     for other_dataset in eligible_datasets:
-        run_dir = OUTPUT_DIR / "runs" / other_dataset
-        if not run_dir.is_dir():
-            continue
-        for run_file in sorted(run_dir.glob("*/autopilot/run.json")):
-            try:
-                seed_text = run_file.parent.parent.name
-                seed = int(seed_text)
-            except (TypeError, ValueError):
+        for seed in seeds:
+            selected_run = runs_by_pair.get((other_dataset, seed))
+            if selected_run is None:
                 continue
-            if not expanded_config and (other_dataset, seed) not in rerun_pairs:
-                continue
-            try:
-                details = json.loads(run_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
+            details, _ = selected_run
             metadata = details.get("meta_features")
             memory_models = details.get("memory_models")
             if not isinstance(metadata, dict) or not isinstance(memory_models, list):
@@ -419,8 +561,8 @@ def _prepare_leave_one_out_memory(
         raise RuntimeError(
             f"Warm-start memory is missing for fewer than {required_datasets} other datasets "
             f"(held out {dataset!r}; found {memory_datasets}). "
-            "Re-run completed autopilot rows into a results/rerun file with "
-            "--rerun-completed so benchmarks/v2/runs/.../run.json is available."
+            "Check the selected autopilot results files and their per-file "
+            "run-details directories."
         )
     if dataset in memory_datasets:
         raise RuntimeError(
@@ -454,6 +596,8 @@ def _run_worker(
     seeds: list[int],
     config_path: str | Path | None = None,
     run_details_dir: str | Path | None = None,
+    memory_results_files: Sequence[str | Path] | None = None,
+    benchmark_pass_id: str = "",
 ) -> dict[str, Any]:
     config = _load_config(config_path) if config_path is not None else _load_config()
     result: dict[str, Any] = {
@@ -469,6 +613,7 @@ def _run_worker(
         "warm_memory_datasets": "",
         "warm_start_used": "",
         "warm_memory_skipped": "",
+        "benchmark_pass_id": benchmark_pass_id,
         "status": "failed",
         "error": "",
     }
@@ -509,6 +654,7 @@ def _run_worker(
                 seeds,
                 method,
                 config_path,
+                memory_results_files,
             )
 
         if method == "autopilot_warm_k2":
@@ -591,6 +737,8 @@ def _run_worker(
             "dataset": dataset,
             "seed": seed,
             "method": method,
+            "results_file_stem": details_root.name,
+            "benchmark_pass_id": benchmark_pass_id,
             "metric": "roc_auc",
             "cv_auc": cv_auc,
             "test_auc": float(test_auc),
@@ -635,6 +783,7 @@ def _run_worker(
             warm_memory_datasets=json.dumps(warm_memory_datasets),
             warm_start_used=warm_start_used,
             warm_memory_skipped=json.dumps(warm_memory_skipped),
+            benchmark_pass_id=benchmark_pass_id,
             tuning_stop_reason=tuning_stop_reason,
             status="completed",
         )
@@ -654,6 +803,8 @@ def _run_subprocess(
     per_run_timeout: float,
     config_path: str | Path | None = None,
     run_details_dir: str | Path | None = None,
+    memory_results_files: Sequence[str | Path] | None = None,
+    benchmark_pass_id: str = "",
 ) -> dict[str, Any]:
     command = [
         sys.executable,
@@ -674,6 +825,13 @@ def _run_subprocess(
         command.extend(["--config", str(config_path)])
     if run_details_dir is not None:
         command.extend(["--run-details-dir", str(run_details_dir)])
+    if memory_results_files:
+        command.extend([
+            "--memory-results-file",
+            *(str(path) for path in memory_results_files),
+        ])
+    if benchmark_pass_id:
+        command.extend(["--benchmark-pass-id", benchmark_pass_id])
     command.extend(["--worker-seeds", *(str(value) for value in seeds)])
     try:
         completed = subprocess.run(
@@ -706,6 +864,7 @@ def _run_subprocess(
         "warm_memory_datasets": "",
         "warm_start_used": "",
         "warm_memory_skipped": "",
+        "benchmark_pass_id": benchmark_pass_id,
         "tuning_stop_reason": "",
         "status": "error",
         "error": str(error),
@@ -723,11 +882,21 @@ def main(argv: list[str] | None = None) -> int:
         "--run-details-dir",
         help="Override run.json output directory",
     )
+    parser.add_argument(
+        "--memory-results-file",
+        nargs="+",
+        type=Path,
+        help=(
+            "Autopilot result files whose per-file run details seed warm memory; "
+            "defaults to the current results file"
+        ),
+    )
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--worker-dataset")
     parser.add_argument("--worker-seed", type=int)
     parser.add_argument("--worker-method")
     parser.add_argument("--worker-seeds", nargs="*", type=int)
+    parser.add_argument("--benchmark-pass-id", default="")
     parser.add_argument("--datasets", nargs="+")
     parser.add_argument("--seeds", nargs="+", type=int)
     parser.add_argument("--methods", nargs="+", choices=METHODS)
@@ -764,6 +933,8 @@ def main(argv: list[str] | None = None) -> int:
             arguments.worker_seeds or [arguments.worker_seed],
             arguments.config,
             arguments.run_details_dir,
+            arguments.memory_results_file,
+            arguments.benchmark_pass_id,
         )
         print(json.dumps(result))
         return 0
@@ -781,14 +952,30 @@ def main(argv: list[str] | None = None) -> int:
     if not csv_path.is_absolute():
         csv_path = PROJECT_ROOT / csv_path
 
-    run_details_dir = arguments.run_details_dir
-    if (
-        run_details_dir is None
-        and csv_path.resolve().is_relative_to(
-            (OUTPUT_DIR / "smoke").resolve()
-        )
+    run_details_dir = (
+        Path(arguments.run_details_dir)
+        if arguments.run_details_dir
+        else _run_details_directory(csv_path)
+    )
+    if arguments.memory_results_file:
+        memory_results_files = [
+            _resolve_project_path(path)
+            for path in arguments.memory_results_file
+        ]
+    elif (
+        arguments.config
+        and str(arguments.config).endswith("benchmark_cc18.yaml")
     ):
-        run_details_dir = OUTPUT_DIR / "smoke" / "runs"
+        memory_results_files = [
+            OUTPUT_DIR / "results_ablation.csv",
+            OUTPUT_DIR / "results_cc18.csv",
+        ]
+    else:
+        memory_results_files = [csv_path]
+        rerun_path = OUTPUT_DIR / "results_rerun.csv"
+        if rerun_path.is_file() and csv_path.resolve() != rerun_path.resolve():
+            memory_results_files.append(rerun_path)
+    benchmark_pass_id = uuid.uuid4().hex
 
     if arguments.rerun_completed:
         if not arguments.results_file:
@@ -833,6 +1020,8 @@ def main(argv: list[str] | None = None) -> int:
             arguments.per_run_timeout,
             arguments.config,
             run_details_dir,
+            memory_results_files,
+            benchmark_pass_id,
         )
         _append_result(csv_path, result)
         print(
