@@ -40,6 +40,7 @@ METHODS = (
     "autopilot_warm_k4",
     "autopilot_planner",
 )
+DEFAULT_PLANNER_MODEL = "qwen2.5-coder:7b"
 RESULT_COLUMNS = (
     "dataset",
     "seed",
@@ -50,6 +51,8 @@ RESULT_COLUMNS = (
     "selected_model",
     "seconds",
     "planner_duplicate_rate",
+    "planner_model",
+    "planner_llm_seconds",
     "warm_memory_datasets",
     "warm_start_used",
     "warm_memory_skipped",
@@ -598,6 +601,8 @@ def _run_worker(
     run_details_dir: str | Path | None = None,
     memory_results_files: Sequence[str | Path] | None = None,
     benchmark_pass_id: str = "",
+    planner_model: str = DEFAULT_PLANNER_MODEL,
+    llm_timeout: float | None = None,
 ) -> dict[str, Any]:
     config = _load_config(config_path) if config_path is not None else _load_config()
     result: dict[str, Any] = {
@@ -610,6 +615,8 @@ def _run_worker(
         "selected_model": "",
         "seconds": "",
         "planner_duplicate_rate": "",
+        "planner_model": planner_model if method == "autopilot_planner" else "",
+        "planner_llm_seconds": "",
         "warm_memory_datasets": "",
         "warm_start_used": "",
         "warm_memory_skipped": "",
@@ -687,6 +694,8 @@ def _run_worker(
             planner=method == "autopilot_planner",
             planner_iterations=6,
             planner_time_budget=time_budget,
+            planner_model=planner_model,
+            planner_llm_timeout=llm_timeout,
         )
         pipeline = final_pipeline(search.report, search.chosen).fit(
             search.X, search.y
@@ -714,6 +723,25 @@ def _run_worker(
         if method == "autopilot_planner":
             reliability = search.planner_details.get("reliability", {})
             planner_duplicate_rate = reliability.get("duplicate_rate", "")
+            planner_model = (
+                search.planner_details.get("llm_model") or planner_model
+            )
+            planner_llm_seconds = round(
+                sum(
+                    float(attempt.get("llm_seconds", 0) or 0)
+                    for attempt in search.planner_details.get("attempts", [])
+                    if isinstance(attempt, dict)
+                ),
+                3,
+            )
+            effective_llm_timeout = float(
+                llm_timeout
+                if llm_timeout is not None
+                else config["llm"].get("timeout", 600)
+            )
+        else:
+            planner_llm_seconds = ""
+            effective_llm_timeout = ""
 
         warm_start_used = ""
         if warm_start:
@@ -743,6 +771,10 @@ def _run_worker(
             "cv_auc": cv_auc,
             "test_auc": float(test_auc),
             "selected_model": selected_model,
+            "seconds": time.perf_counter() - started,
+            "planner_model": planner_model if method == "autopilot_planner" else "",
+            "planner_llm_seconds": planner_llm_seconds,
+            "llm_timeout_seconds": effective_llm_timeout,
             "tuning_stop_reason": tuning_stop_reason,
             "meta_features": search.meta_features,
             "memory_models": search.memory_models,
@@ -778,8 +810,12 @@ def _run_worker(
             test_auc=float(test_auc),
             cv_auc=cv_auc,
             selected_model=selected_model,
-            seconds=time.perf_counter() - started,
+            seconds=run_details["seconds"],
             planner_duplicate_rate=planner_duplicate_rate,
+            planner_model=(
+                planner_model if method == "autopilot_planner" else ""
+            ),
+            planner_llm_seconds=planner_llm_seconds,
             warm_memory_datasets=json.dumps(warm_memory_datasets),
             warm_start_used=warm_start_used,
             warm_memory_skipped=json.dumps(warm_memory_skipped),
@@ -805,6 +841,8 @@ def _run_subprocess(
     run_details_dir: str | Path | None = None,
     memory_results_files: Sequence[str | Path] | None = None,
     benchmark_pass_id: str = "",
+    planner_model: str = DEFAULT_PLANNER_MODEL,
+    llm_timeout: float | None = None,
 ) -> dict[str, Any]:
     command = [
         sys.executable,
@@ -818,11 +856,15 @@ def _run_subprocess(
         method,
         "--max-trials",
         str(max_trials),
+        "--planner-model",
+        planner_model,
     ]
     if time_budget is not None:
         command.extend(["--time-budget", str(time_budget)])
     if config_path is not None:
         command.extend(["--config", str(config_path)])
+    if llm_timeout is not None:
+        command.extend(["--llm-timeout", str(llm_timeout)])
     if run_details_dir is not None:
         command.extend(["--run-details-dir", str(run_details_dir)])
     if memory_results_files:
@@ -861,6 +903,8 @@ def _run_subprocess(
         "selected_model": "",
         "seconds": per_run_timeout,
         "planner_duplicate_rate": "",
+        "planner_model": planner_model if method == "autopilot_planner" else "",
+        "planner_llm_seconds": "",
         "warm_memory_datasets": "",
         "warm_start_used": "",
         "warm_memory_skipped": "",
@@ -904,6 +948,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--time-budget", type=float, default=300.0)
     parser.add_argument("--per-run-timeout", type=float, default=900.0)
     parser.add_argument(
+        "--planner-model",
+        default=DEFAULT_PLANNER_MODEL,
+        help=f"LLM model for autopilot_planner (default {DEFAULT_PLANNER_MODEL})",
+    )
+    parser.add_argument(
+        "--llm-timeout",
+        type=float,
+        help="LLM request timeout in seconds (default: configured LLM timeout)",
+    )
+    parser.add_argument(
         "--rerun-completed",
         action="store_true",
         help="ignore existing completed rows and write to a separate results file",
@@ -935,6 +989,8 @@ def main(argv: list[str] | None = None) -> int:
             arguments.run_details_dir,
             arguments.memory_results_file,
             arguments.benchmark_pass_id,
+            arguments.planner_model,
+            arguments.llm_timeout,
         )
         print(json.dumps(result))
         return 0
@@ -1022,6 +1078,8 @@ def main(argv: list[str] | None = None) -> int:
             run_details_dir,
             memory_results_files,
             benchmark_pass_id,
+            arguments.planner_model,
+            arguments.llm_timeout,
         )
         _append_result(csv_path, result)
         print(

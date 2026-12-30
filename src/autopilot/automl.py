@@ -246,6 +246,8 @@ def search_models(
     planner_iterations: int = autopilot_planner.DEFAULT_ITERATIONS,
     planner_time_budget: float | None = autopilot_planner.DEFAULT_TIME_BUDGET,
     planner_improvement_margin: float = autopilot_planner.DEFAULT_IMPROVEMENT_MARGIN,
+    planner_model: str | None = None,
+    planner_llm_timeout: float | None = None,
 ) -> SearchResult:
     """Choose a model using training rows only."""
     report = inspect_dataset(train, target=target, task=task,
@@ -490,6 +492,8 @@ def search_models(
             improvement_margin=planner_improvement_margin,
             allow_ensemble=ensemble,
             seed=seed,
+            llm_model=planner_model,
+            llm_timeout=planner_llm_timeout,
             progress=progress,
         )
         chosen = outcome.models

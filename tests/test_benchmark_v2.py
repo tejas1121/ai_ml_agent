@@ -242,6 +242,8 @@ def test_smoke_results_isolate_run_details(monkeypatch, tmp_path: Path):
         tmp_path / "benchmarks" / "v2" / "smoke" / "runs",
         memory_sources,
         "pass-123",
+        "qwen2.5-coder:14b",
+        1800,
     )
 
     assert "--run-details-dir" in captured["command"]
@@ -256,6 +258,12 @@ def test_smoke_results_isolate_run_details(monkeypatch, tmp_path: Path):
     assert captured["command"][
         captured["command"].index("--benchmark-pass-id") + 1
     ] == "pass-123"
+    assert captured["command"][
+        captured["command"].index("--planner-model") + 1
+    ] == "qwen2.5-coder:14b"
+    assert captured["command"][
+        captured["command"].index("--llm-timeout") + 1
+    ] == "1800"
 
 
 def test_run_details_directory_is_scoped_to_results_file(
@@ -450,18 +458,24 @@ def test_planner_run_json_saves_full_planner_details(
             "starting_cv_score": 0.82,
             "final_cv_score": 0.82,
             "llm_calls": 3,
+                "llm_model": "qwen2.5-coder:14b",
+                "llm_timeout_seconds": 1800,
             "attempts": [{
                 "action": {"family": "catboost"},
                 "status": "duplicate",
                 "accepted": False,
                 "cv_score": 0.82,
+                    "llm_seconds": 2.5,
             }],
             "reliability": {"duplicate_rate": 0.333},
         }
         X = None
         y = None
 
+    captured_search = {}
+
     def fake_search_models(frame, target, task, **kwargs):
+        captured_search.update(kwargs)
         fake = FakeSearch()
         fake.X = frame.drop(columns=[target]).copy()
         fake.y = frame[target].to_numpy()
@@ -492,9 +506,15 @@ def test_planner_run_json_saves_full_planner_details(
         seeds=[0],
         run_details_dir=output_dir / "runs" / "results_cc18",
         benchmark_pass_id="pass-123",
+        planner_model="qwen2.5-coder:14b",
+        llm_timeout=1800,
     )
 
     assert result["status"] == "completed"
+    assert result["planner_model"] == "qwen2.5-coder:14b"
+    assert result["planner_llm_seconds"] == 2.5
+    assert captured_search["planner_model"] == "qwen2.5-coder:14b"
+    assert captured_search["planner_llm_timeout"] == 1800
     run_file = (
         output_dir
         / "runs"
@@ -510,6 +530,9 @@ def test_planner_run_json_saves_full_planner_details(
     assert details["planner"]["enabled"] is True
     assert details["planner"]["attempts"][0]["status"] == "duplicate"
     assert details["planner"]["llm_calls"] == 3
+    assert details["planner_model"] == "qwen2.5-coder:14b"
+    assert details["llm_timeout_seconds"] == 1800
+    assert details["planner_llm_seconds"] == 2.5
 
 
 def test_old_pass1_header_is_upgraded_by_name(tmp_path: Path):

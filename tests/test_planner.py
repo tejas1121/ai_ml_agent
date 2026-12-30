@@ -639,6 +639,77 @@ def test_identical_planner_rerun_uses_response_cache(tmp_path):
     assert provider.calls[0]["format"]["type"] == "object"
 
 
+def test_run_planner_passes_model_and_timeout_to_llm_client(monkeypatch):
+    model_name = "qwen2.5-coder:14b"
+    client = MockLLM([
+        proposal({"type": "change_model", "family": "extra_trees"})
+    ])
+    client.model = model_name
+    client.timeout = 1800
+    constructor_args = {}
+
+    def fake_client_factory(**kwargs):
+        constructor_args.update(kwargs)
+        return client
+
+    monkeypatch.setattr(planner, "LLMClient", fake_client_factory)
+    data, selected, initial, results = candidates()
+
+    outcome = planner.run_planner(
+        data,
+        selected,
+        initial,
+        results,
+        "test leaderboard summary",
+        [],
+        warm_start_enabled=False,
+        iterations=1,
+        time_budget=None,
+        llm_model=model_name,
+        llm_timeout=1800,
+    )
+
+    assert constructor_args == {"model": model_name, "timeout": 1800}
+    assert outcome.details["llm_model"] == model_name
+    assert outcome.details["llm_timeout_seconds"] == 1800
+
+
+def test_explicit_llm_timeout_is_not_clipped_to_planner_remaining_time(tmp_path):
+    provider = OllamaProvider("http://localhost:11434", "qwen2.5-coder:14b", 1800)
+    client = LLMClient(
+        _provider=provider,
+        _cache_dir=tmp_path / "cache",
+        _log_db_path=tmp_path / "calls.db",
+    )
+    observed_timeouts = []
+
+    def fake_chat(*args, **kwargs):
+        observed_timeouts.append(provider.timeout)
+        return LLMResult("", 0, 0, 0.0, False)
+
+    client.chat = fake_chat
+    planner._chat_with_deadline(
+        client,
+        [],
+        run_id="test",
+        seed=0,
+        remaining=0.25,
+        response_schema={},
+    )
+    planner._chat_with_deadline(
+        client,
+        [],
+        run_id="test",
+        seed=0,
+        remaining=0.25,
+        response_schema={},
+        allow_timeout_overrun=True,
+    )
+
+    assert observed_timeouts == [0.25, 1800]
+    assert provider.timeout == 1800
+
+
 def test_legacy_cache_key_is_unchanged_when_options_are_omitted(tmp_path):
     client = LLMClient(
         _provider=CountingProvider("{}"),

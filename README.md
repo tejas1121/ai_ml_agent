@@ -470,6 +470,13 @@ test protocol:
 All Phase 8 methods use saved run details for real tuned configurations, save
 per-trial Optuna history, and write to `benchmarks/v2/results_ablation.csv`.
 Warm memory summaries are printed per run; held-out datasets are excluded.
+Planner runs use `qwen2.5-coder:7b` by default; `--planner-model` selects a
+different Ollama model, and the response cache is scoped by model name.
+`--llm-timeout` overrides the configured per-request timeout (600 seconds by
+default). The selected planner model, effective request timeout, and cumulative
+per-run LLM time are saved in the result row and `run.json`. An explicit
+request timeout may let an in-flight planner call finish after the planner
+budget; no new planner iteration starts once that budget is exhausted.
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\run_benchmark_v2.py `
@@ -477,6 +484,20 @@ Warm memory summaries are printed per run; held-out datasets are excluded.
   --results-file benchmarks/v2/results_ablation.csv `
   --max-trials 20 --time-budget 900 --per-run-timeout 1800
 .\.venv\Scripts\python.exe scripts\analyze_benchmark_v2.py
+```
+
+For the seed-0 14B planner comparison against the saved 7B check:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_benchmark_v2.py `
+  --seeds 0 --methods autopilot_planner `
+  --results-file benchmarks\v2\results_planner_14b.csv `
+  --planner-model qwen2.5-coder:14b --llm-timeout 1800 `
+  --max-trials 20 --time-budget 900 --per-run-timeout 5400
+.\.venv\Scripts\python.exe scripts\diagnose_planner_v2.py `
+  --results-file benchmarks\v2\results_planner_check.csv benchmarks\v2\results_planner_14b.csv `
+  --output benchmarks\v2\planner_model_runs.csv `
+  --comparison-output benchmarks\v2\planner_model_comparison.csv
 ```
 
 For multi-file analysis, pass result files from different conditions together.
