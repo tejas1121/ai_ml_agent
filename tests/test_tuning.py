@@ -57,6 +57,22 @@ def test_tuning_never_ends_below_the_default_and_repeats(task):
         assert all(used[k] == v for k, v in first.best_parameters.items())
 
 
+def test_tuning_records_per_trial_history_including_default():
+    data = fold_data("binary")
+    default = cross_validate_model(small_zoo("binary")[0], data)
+    result = tune_model(default, data, 3, None, seed=11)
+
+    assert result.trial_history
+    assert result.trial_history[0]["trial"] == 0
+    assert result.trial_history[0]["cv_score"] == default.mean
+    assert all(
+        "trial" in trial
+        and "parameters" in trial
+        and "cv_score" in trial
+        for trial in result.trial_history
+    )
+
+
 def test_time_budget_stops_tuning_and_is_reported():
     data = fold_data("binary")
     defaults = [cross_validate_model(m, data) for m in small_zoo("binary")]

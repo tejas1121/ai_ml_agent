@@ -235,6 +235,9 @@ def search_models(
     on_stage: Callable[[str], None] | None = None,
     warm_start: bool = False,
     warm_start_db_path: str | Path | None = None,
+    warm_start_neighbor_k: int = 3,
+    warm_start_neighbor_selection: str = "similarity",
+    warm_start_neighbor_seed: int = 0,
     warm_start_max_distance: float = autopilot_meta.DEFAULT_MAX_DISTANCE,
     warm_start_near_duplicate_distance: float = (
         autopilot_meta.DEFAULT_NEAR_DUPLICATE_DISTANCE
@@ -243,6 +246,8 @@ def search_models(
     planner_iterations: int = autopilot_planner.DEFAULT_ITERATIONS,
     planner_time_budget: float | None = autopilot_planner.DEFAULT_TIME_BUDGET,
     planner_improvement_margin: float = autopilot_planner.DEFAULT_IMPROVEMENT_MARGIN,
+    planner_model: str | None = None,
+    planner_llm_timeout: float | None = None,
 ) -> SearchResult:
     """Choose a model using training rows only."""
     report = inspect_dataset(train, target=target, task=task,
@@ -278,9 +283,12 @@ def search_models(
         autopilot_meta.retrieve_warm_start_context(
             meta_features,
             task,
+            k=warm_start_neighbor_k,
             max_distance=warm_start_max_distance,
             near_duplicate_distance=warm_start_near_duplicate_distance,
             db_path=warm_start_db_path,
+            neighbor_selection=warm_start_neighbor_selection,
+            neighbor_seed=warm_start_neighbor_seed,
         )
         if warm_start else {
             "candidate_count": 0,
@@ -484,6 +492,8 @@ def search_models(
             improvement_margin=planner_improvement_margin,
             allow_ensemble=ensemble,
             seed=seed,
+            llm_model=planner_model,
+            llm_timeout=planner_llm_timeout,
             progress=progress,
         )
         chosen = outcome.models
@@ -761,7 +771,8 @@ def run_automl(
                     "failed_trials": t.failed_trials, "seconds": round(t.seconds, 2),
                     "improved": t.improved, "best_parameters": t.best_parameters,
                     "warm_start_count": t.warm_start_count,
-                    "warm_start_trials": t.warm_start_trials}
+                    "warm_start_trials": t.warm_start_trials,
+                    "trial_history": t.trial_history}
                    for t in search.tuning],
         "autopilot_memory_run_id": memory_run_id,
         "warm_start": {

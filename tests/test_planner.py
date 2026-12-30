@@ -639,6 +639,100 @@ def test_identical_planner_rerun_uses_response_cache(tmp_path):
     assert provider.calls[0]["format"]["type"] == "object"
 
 
+def test_run_planner_passes_model_and_timeout_to_llm_client(monkeypatch):
+    model_name = "qwen2.5-coder:14b"
+    client = MockLLM([
+        proposal({"type": "change_model", "family": "extra_trees"})
+    ])
+    client.model = model_name
+    client.timeout = 1800
+    constructor_args = {}
+
+    def fake_client_factory(**kwargs):
+        constructor_args.update(kwargs)
+        return client
+
+    monkeypatch.setattr(planner, "LLMClient", fake_client_factory)
+    data, selected, initial, results = candidates()
+
+    outcome = planner.run_planner(
+        data,
+        selected,
+        initial,
+        results,
+        "test leaderboard summary",
+        [],
+        warm_start_enabled=False,
+        iterations=1,
+        time_budget=None,
+        llm_model=model_name,
+        llm_timeout=1800,
+    )
+
+    assert constructor_args == {"model": model_name, "timeout": 1800}
+    assert outcome.details["llm_model"] == model_name
+    assert outcome.details["llm_timeout_seconds"] == 1800
+    assert outcome.details["stop_reason_code"] == "max_iterations"
+
+
+def test_planner_records_budget_stop_reason():
+    client = MockLLM([])
+    data, selected, initial, results = candidates()
+
+    outcome = planner.run_planner(
+        data,
+        selected,
+        initial,
+        results,
+        "test leaderboard summary",
+        [],
+        warm_start_enabled=False,
+        iterations=2,
+        time_budget=1e-12,
+        client=client,
+    )
+
+    assert client.calls == []
+    assert outcome.details["status"] == "stopped"
+    assert outcome.details["stop_reason_code"] == "budget"
+
+
+def test_explicit_llm_timeout_is_not_clipped_to_planner_remaining_time(tmp_path):
+    provider = OllamaProvider("http://localhost:11434", "qwen2.5-coder:14b", 1800)
+    client = LLMClient(
+        _provider=provider,
+        _cache_dir=tmp_path / "cache",
+        _log_db_path=tmp_path / "calls.db",
+    )
+    observed_timeouts = []
+
+    def fake_chat(*args, **kwargs):
+        observed_timeouts.append(provider.timeout)
+        return LLMResult("", 0, 0, 0.0, False)
+
+    client.chat = fake_chat
+    planner._chat_with_deadline(
+        client,
+        [],
+        run_id="test",
+        seed=0,
+        remaining=0.25,
+        response_schema={},
+    )
+    planner._chat_with_deadline(
+        client,
+        [],
+        run_id="test",
+        seed=0,
+        remaining=0.25,
+        response_schema={},
+        allow_timeout_overrun=True,
+    )
+
+    assert observed_timeouts == [0.25, 1800]
+    assert provider.timeout == 1800
+
+
 def test_legacy_cache_key_is_unchanged_when_options_are_omitted(tmp_path):
     client = LLMClient(
         _provider=CountingProvider("{}"),
@@ -836,6 +930,7 @@ def test_planner_stops_after_three_non_consecutive_repeats(monkeypatch):
     assert len(client.calls) == 6
     assert [model.estimator.n_estimators for model in evaluated] == [200, 300, 400]
     assert outcome.details["status"] == "stopped"
+    assert outcome.details["stop_reason_code"] == "duplicates"
     assert "3 duplicate proposals" in outcome.details["reason"]
     reliability = outcome.details["reliability"]
     assert reliability["duplicate_proposals"] == 3
@@ -1157,6 +1252,7 @@ def test_planner_stops_cleanly_when_no_untried_values_remain(monkeypatch):
     assert len(client.calls) == len(evaluated) == 1  # no call once nothing is left
     assert statuses(outcome) == ["rejected"]
     assert outcome.details["status"] == "exhausted"
+    assert outcome.details["stop_reason_code"] == "exhausted"
     assert "no untried settings remain" in outcome.details["reason"]
     assert outcome.details["iterations_used"] == 1
     assert outcome.details["reliability"]["duplicate_proposals"] == 0
@@ -1171,6 +1267,7 @@ def test_exhausted_planner_makes_no_llm_call_and_reports_it(monkeypatch):
 
     assert client.calls == []
     assert outcome.details["status"] == "exhausted"
+    assert outcome.details["stop_reason_code"] == "exhausted"
     assert outcome.details["iterations_used"] == 0
     assert outcome.details["attempts"] == []
     assert outcome.details["reliability"]["no_op_rate"] == 0.0

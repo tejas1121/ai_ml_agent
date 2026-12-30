@@ -431,6 +431,14 @@ and do not stop other runs. Use `--datasets`, `--seeds`, `--methods`,
 `--max-trials`, `--time-budget`, and `--per-run-timeout` to narrow or configure
 the run.
 
+Run details are isolated by result-file stem:
+`benchmarks/v2/runs/<results-file-stem>/<dataset>/<seed>/<method>/run.json`.
+Smoke results are isolated under `benchmarks/v2/smoke/runs/<results-file-stem>/`.
+For warm runs, `--memory-results-file` selects one or more completed autopilot
+result files; each donor file is read from its matching per-file run-details
+folder. The CC18 config defaults to `results_ablation.csv` (the original eight)
+and `results_cc18.csv` (the 19 added datasets) as memory sources.
+
 The smoke run must use the ignored `benchmarks/v2/smoke/` folder and must not
 be committed:
 
@@ -448,6 +456,74 @@ The runner writes a resumable `benchmarks/v2/results.csv` and
 `benchmarks/v2/manifest.json`. The analyzer writes joined rows, summary tables,
 Wilcoxon comparisons, charts, and `benchmarks/v2/summary.md`. It reads
 `results/` read-only and works with partial benchmark results.
+
+## Phase 8 warm-start and planner research
+
+Phase 8 adds warm-start ablation methods while preserving the Phase I split and
+test protocol:
+
+- `autopilot_warm_shuffled`: the same LOODO memory pool with randomly seeded
+  neighbour selection instead of similarity ranking.
+- `autopilot_warm_k2` and `autopilot_warm_k4`: seeded selection of only 2 or 4
+  other-dataset memory sources.
+
+All Phase 8 methods use saved run details for real tuned configurations, save
+per-trial Optuna history, and write to `benchmarks/v2/results_ablation.csv`.
+Warm memory summaries are printed per run; held-out datasets are excluded.
+Planner runs use `qwen2.5-coder:7b` by default; `--planner-model` selects a
+different Ollama model, and the response cache is scoped by model name.
+`--llm-timeout` overrides the configured per-request timeout (600 seconds by
+default). The selected planner model, effective request timeout, and cumulative
+per-run LLM time are saved in the result row and `run.json`. An explicit
+request timeout may let an in-flight planner call finish after the planner
+budget; no new planner iteration starts once that budget is exhausted.
+`--planner-time-budget` independently sets the planner budget and defaults to
+the value of `--time-budget`, preserving existing behavior. Its effective value
+and normalized planner stop reason are recorded in the manifest, result row,
+and `run.json`.
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_benchmark_v2.py `
+  --methods autopilot autopilot_warm autopilot_warm_shuffled autopilot_warm_k2 autopilot_warm_k4 `
+  --results-file benchmarks/v2/results_ablation.csv `
+  --max-trials 20 --time-budget 900 --per-run-timeout 1800
+.\.venv\Scripts\python.exe scripts\analyze_benchmark_v2.py
+```
+
+For the seed-0 14B planner comparison against the saved 7B check:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_benchmark_v2.py `
+  --seeds 0 --methods autopilot_planner `
+  --results-file benchmarks\v2\results_planner_14b.csv `
+  --planner-model qwen2.5-coder:14b --llm-timeout 1800 `
+  --max-trials 20 --time-budget 900 --planner-time-budget 7200 `
+  --per-run-timeout 9000
+.\.venv\Scripts\python.exe scripts\diagnose_planner_v2.py `
+  --results-file benchmarks\v2\results_planner_check.csv benchmarks\v2\results_planner_14b.csv `
+  --output benchmarks\v2\planner_model_runs.csv `
+  --comparison-output benchmarks\v2\planner_model_comparison.csv
+```
+
+For multi-file analysis, pass result files from different conditions together.
+Warm rows are kept distinct as `warm_mem7` from `results_ablation.csv` and
+`warm_mem26` from `results_cc18.csv`; the latter is compared with plain on all
+27 datasets. To run a timing-only warm pass with the existing 26-dataset memory:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_benchmark_v2.py `
+  --config configs\benchmark_cc18.yaml --seeds 0 1 2 `
+  --methods autopilot_warm --results-file benchmarks\v2\results_timing.csv `
+  --memory-results-file benchmarks\v2\results_ablation.csv benchmarks\v2\results_cc18.csv `
+  --max-trials 20 --time-budget 900 --per-run-timeout 1800
+.\.venv\Scripts\python.exe scripts\analyze_benchmark_v2.py `
+  --results-file benchmarks\v2\results_cc18.csv benchmarks\v2\results_ablation.csv benchmarks\v2\results_timing.csv
+```
+
+Analysis labels runtime pairs as `same pass` only when methods were interleaved
+for the same dataset/seed in one results file and have the same runner command
+ID; legacy rows without command IDs use their interleaved row group. All other
+timing comparisons are `different passes`.
 
 ## Frozen results and reproducibility
 

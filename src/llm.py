@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import tempfile
@@ -141,15 +142,20 @@ class LLMClient:
     def __init__(
         self,
         *,
+        model: str | None = None,
+        timeout: float | None = None,
         _provider: ChatProvider | None = None,
         _cache_dir: Path | None = None,
         _log_db_path: Path | None = None,
     ) -> None:
         settings = _load_settings()
-        self.model = settings["model"]
+        self.model = settings["model"] if model is None else model
+        self.timeout = settings["timeout"] if timeout is None else float(timeout)
         self.seed = settings["seed"]
+        if not math.isfinite(self.timeout) or self.timeout <= 0:
+            raise ValueError("LLM timeout must be a finite number greater than zero.")
         self._provider = _provider or OllamaProvider(
-            settings["base_url"], self.model, settings["timeout"]
+            settings["base_url"], self.model, self.timeout
         )
         self._cache_dir = _cache_dir or PROJECT_ROOT / "data" / "llm_cache"
         self._log_db_path = _log_db_path or PROJECT_ROOT / "data" / "llm_log.db"

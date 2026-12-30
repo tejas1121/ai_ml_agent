@@ -89,6 +89,7 @@ def disabled_planner_details(warm_start_enabled: bool = False) -> dict[str, Any]
     return {
         "enabled": False,
         "status": "disabled",
+        "stop_reason_code": "disabled",
         "improved": False,
         "warm_start_enabled": warm_start_enabled,
         "attempts": [],
@@ -770,10 +771,15 @@ def _chat_with_deadline(
     seed: int,
     remaining: float | None,
     response_schema: dict[str, Any],
+    allow_timeout_overrun: bool = False,
 ) -> LLMResult:
     provider = getattr(client, "_provider", None)
     previous_timeout: float | None = None
-    if remaining is not None and isinstance(provider, OllamaProvider):
+    if (
+        remaining is not None
+        and isinstance(provider, OllamaProvider)
+        and not allow_timeout_overrun
+    ):
         previous_timeout = provider.timeout
         provider.timeout = min(previous_timeout, remaining)
     try:
@@ -808,6 +814,8 @@ def _details(
     warm_start_enabled: bool,
     warm_start_suggestions: list[dict[str, Any]],
     llm_model: str | None,
+    llm_timeout_seconds: float | None,
+    stop_reason_code: str,
     accepted_iteration: int | None,
 ) -> dict[str, Any]:
     count = len(attempts)
@@ -819,6 +827,7 @@ def _details(
         "enabled": True,
         "status": status,
         "reason": reason,
+        "stop_reason_code": stop_reason_code,
         "improved": improved,
         "starting_cv_score": starting_score,
         "final_cv_score": final_score,
@@ -830,6 +839,7 @@ def _details(
         "time_budget_seconds": time_budget,
         "seconds": round(seconds, 3),
         "llm_model": llm_model,
+        "llm_timeout_seconds": llm_timeout_seconds,
         "warm_start_enabled": warm_start_enabled,
         "warm_start_suggestions": warm_start_suggestions if warm_start_enabled else [],
         "attempts": attempts,
@@ -861,6 +871,8 @@ def run_planner(
     improvement_margin: float = DEFAULT_IMPROVEMENT_MARGIN,
     allow_ensemble: bool = True,
     seed: int = 0,
+    llm_model: str | None = None,
+    llm_timeout: float | None = None,
     client: LLMClient | None = None,
     progress: Callable[[str], None] = lambda _message: None,
 ) -> PlannerOutcome:
@@ -873,6 +885,10 @@ def run_planner(
         raise ValueError("time_budget must be a finite non-negative number or None.")
     if time_budget == 0:
         time_budget = None
+    if llm_timeout is not None and (
+        not math.isfinite(llm_timeout) or llm_timeout <= 0
+    ):
+        raise ValueError("llm_timeout must be a finite positive number or None.")
     if not math.isfinite(improvement_margin) or improvement_margin < 0:
         raise ValueError("improvement_margin must be a finite non-negative number.")
     if not starting_models:
@@ -921,7 +937,10 @@ def run_planner(
     accepted_iteration: int | None = None
     stop_status = ""
     stop_reason = ""
-    llm_model = getattr(client, "model", None) if client is not None else None
+    llm_model = getattr(client, "model", None) if client is not None else llm_model
+    effective_llm_timeout = (
+        getattr(client, "timeout", None) if client is not None else llm_timeout
+    )
 
     def is_known(signature: str) -> bool:
         """Tell whether proposing this candidate again would be a duplicate."""
@@ -947,7 +966,12 @@ def run_planner(
         stop_reason = "Planner iterations are set to zero."
     else:
         try:
-            actual_client = client if client is not None else LLMClient()
+            if client is not None:
+                actual_client = client
+            elif llm_model is None and llm_timeout is None:
+                actual_client = LLMClient()
+            else:
+                actual_client = LLMClient(model=llm_model, timeout=llm_timeout)
         except (OSError, ValueError) as error:
             actual_client = None
             stop_status = "failed"
@@ -961,6 +985,7 @@ def run_planner(
                 + f"-{seed}"
             )
             llm_model = getattr(actual_client, "model", None)
+            effective_llm_timeout = getattr(actual_client, "timeout", None)
             for iteration in range(1, iterations + 1):
                 iterations_used = iteration
                 repair_error = ""
@@ -1031,6 +1056,7 @@ def run_planner(
                             seed=client_seed + llm_calls,
                             remaining=remaining,
                             response_schema=response_schema,
+                            allow_timeout_overrun=llm_timeout is not None,
                         )
                         attempt["llm_seconds"] = round(
                             time.perf_counter() - llm_started, 3
@@ -1290,6 +1316,26 @@ def run_planner(
 
     improved = accepted_iteration is not None
     status = stop_status or ("improved" if improved else "completed")
+    if stop_status == "exhausted":
+        stop_reason_code = "exhausted"
+    elif stop_status == "stopped":
+        lowered_reason = stop_reason.lower()
+        if "duplicate proposals" in lowered_reason:
+            stop_reason_code = "duplicates"
+        elif "time budget" in lowered_reason:
+            stop_reason_code = "budget"
+        elif "unavailable" in lowered_reason:
+            stop_reason_code = "llm_unavailable"
+        else:
+            stop_reason_code = "stopped"
+    elif stop_status == "failed":
+        stop_reason_code = "error"
+    elif stop_status == "skipped" or iterations == 0:
+        stop_reason_code = "skipped"
+    elif iterations_used >= iterations:
+        stop_reason_code = "max_iterations"
+    else:
+        stop_reason_code = "completed"
     details = _details(
         status=status,
         reason=stop_reason,
@@ -1306,6 +1352,8 @@ def run_planner(
         warm_start_enabled=warm_start_enabled,
         warm_start_suggestions=warm_start_suggestions,
         llm_model=llm_model,
+        llm_timeout_seconds=effective_llm_timeout,
+        stop_reason_code=stop_reason_code,
         accepted_iteration=accepted_iteration,
     )
     return PlannerOutcome(current.models, current.cv, details, accepted_iteration)

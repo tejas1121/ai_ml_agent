@@ -7,6 +7,7 @@ import json
 import math
 import numbers
 import re
+import random
 import sqlite3
 import unicodedata
 from collections import defaultdict
@@ -293,10 +294,14 @@ def retrieve_warm_start_context(
     max_distance: float = DEFAULT_MAX_DISTANCE,
     db_path: str | Path | None = None,
     near_duplicate_distance: float = DEFAULT_NEAR_DUPLICATE_DISTANCE,
+    neighbor_selection: str = "similarity",
+    neighbor_seed: int = 0,
 ) -> dict[str, Any]:
     """Rank same-task datasets and explain which can safely warm-start this run."""
     if k < 0:
         raise ValueError("k must be non-negative.")
+    if neighbor_selection not in {"similarity", "random"}:
+        raise ValueError("neighbor_selection must be 'similarity' or 'random'.")
     if not math.isfinite(max_distance) or max_distance < 0:
         raise ValueError("max_distance must be a finite non-negative number.")
     if not math.isfinite(near_duplicate_distance) or near_duplicate_distance < 0:
@@ -422,7 +427,14 @@ def retrieve_warm_start_context(
             and distances[dataset_hash] <= max_distance
         )
     ]
-    retrieved = within_threshold[:k] if enough_references else []
+    if not enough_references:
+        retrieved = []
+    elif neighbor_selection == "random":
+        eligible = list(within_threshold)
+        random.Random(neighbor_seed).shuffle(eligible)
+        retrieved = eligible[:k]
+    else:
+        retrieved = within_threshold[:k]
     retrieved_set = set(retrieved)
     candidates = []
     for dataset_hash in ordered:
