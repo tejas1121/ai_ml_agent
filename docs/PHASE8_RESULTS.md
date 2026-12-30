@@ -18,8 +18,12 @@ train/test splits with the listed seeds.
 
 | Reproducibility check | Exact test-AUC and CV-AUC matches |
 | --- | ---: |
-| Phase 7 results vs rerun | 24/24 |
-| Phase 7 results vs ablation run (autopilot and autopilot_warm) | 48/48 |
+| Phase 7 autopilot results vs rerun | 24/24 |
+| Phase 7 autopilot results vs ablation autopilot rows | 24/24 |
+
+`results.csv` contains 48 warm rows while `results_ablation.csv` contains 24, so those rows are
+not a 48-run one-to-one reproducibility check. CV-AUC was checked and matched exactly in the two
+24-run comparisons above.
 
 Sources: [results.csv](../benchmarks/v2/results.csv),
 [results_rerun.csv](../benchmarks/v2/results_rerun.csv), and
@@ -46,17 +50,20 @@ Sources: [mean_auc.csv](../benchmarks/v2/mean_auc.csv),
 
 ## 3. Warm start on the expanded set
 
-| Paired comparison | Pairs | Mean AUC difference | Wins/ties/losses |
-| --- | ---: | ---: | ---: |
-| 26-dataset-memory warm minus plain, all 27 datasets | 81 | -0.000130 | 26/36/19 |
-| 26-dataset-memory warm minus 7-dataset-memory warm, original 8 | 24 | -0.000405 | 4/13/7 |
+| Paired comparison | Pairs | Mean AUC difference | Wins/ties/losses | Wilcoxon p |
+| --- | ---: | ---: | ---: | ---: |
+| 26-dataset-memory warm minus plain, all 27 datasets | 81 | -0.000130 | 26/36/19 | 0.663874 |
+| 26-dataset-memory warm minus 7-dataset-memory warm, original 8 | 24 | -0.000405 | 4/13/7 | 0.373945 |
 
-The 81-pair AUC row is a descriptive join of completed rows: the original-eight plain rows come
-from `results_ablation.csv`, the other plain rows and all 27 warm rows from `results_cc18.csv`.
-The existing expanded-set direct-AUC export contains only 19 pairs, so this 81-pair AUC result is
-not an exported inferential analysis; no 81-pair Wilcoxon p-value is available. The saved
-7-vs-26 memory-size analysis tables are empty, so the 24-pair result above is also descriptive
-and has no p-value.
+These are paired completed-row comparisons after retaining the latest completed row for each
+`(dataset, seed, method)`. The 81-pair plain comparison joins the original-eight plain rows from
+`results_ablation.csv` with the 19 added-dataset plain rows from `results_cc18.csv`; the 26-memory
+warm rows are from `results_cc18.csv`.
+
+Sources: [combined_analysis/direct_auc_ablations.csv](../benchmarks/v2/combined_analysis/direct_auc_ablations.csv),
+[combined_analysis/memory_size_auc.csv](../benchmarks/v2/combined_analysis/memory_size_auc.csv),
+[results_ablation.csv](../benchmarks/v2/results_ablation.csv), and
+[results_cc18.csv](../benchmarks/v2/results_cc18.csv).
 
 ### Best-CV-so-far curves
 
@@ -104,15 +111,14 @@ banknote-authentication seeds 0 and 1 (`no tuning improved`).
 
 Sources: [direct_auc_ablations.csv](../benchmarks/v2/direct_auc_ablations.csv),
 [warm_start_used_counts.csv](../benchmarks/v2/warm_start_used_counts.csv), and
-[results_cc18.csv](../benchmarks/v2/results_cc18.csv) and
+[results_cc18.csv](../benchmarks/v2/results_cc18.csv), and
 [timing_analysis/summary.md](../benchmarks/v2/timing_analysis/summary.md).
 
 ## 4. Runtime and pass fairness
 
 On the 19 new datasets (57 matched dataset-seed pairs), the pass-1 plain runs totaled **16,546.50
 seconds** and pass-2 warm runs totaled **13,197.79 seconds**, an apparent **20.24% lower** total
-for warm. Across all 81 matched rows, the raw totals imply 14.46% less time. These are
-cross-pass comparisons, not controlled timing estimates.
+for warm. This is a cross-pass comparison, not a controlled timing estimate.
 
 The separate same-pass timing comparison had 19 pairs:
 
@@ -131,9 +137,10 @@ Sources: [results_cc18.csv](../benchmarks/v2/results_cc18.csv),
 
 ## 5. LLM planner (7B)
 
-The Phase 7 planner had identical test AUC to plain AutoPilot in 24/24 pairs. Its median runtime
-was 523.46 s versus 123.67 s for plain AutoPilot (about 4.2x), in the saved 24-pair timing
-comparison.
+The Phase 7 planner had identical test AUC to plain AutoPilot in 24/24 pairs. In `results.csv`,
+the planner median was 523.46 s and plain AutoPilot's median was 167.53 s (about 3.1x). These
+methods ran in different passes, so the timing ratio is descriptive rather than a controlled
+same-pass comparison.
 
 The saved planner diagnosis check covers 8 runs, all seed 0: **49 proposal attempts**, **47
 distinct proposals**, **2 duplicates**, and **0 accepted improvements**. The planner's `_beats()`
@@ -141,11 +148,26 @@ acceptance margin was 0.002 CV points. For diabetes, the best proposal was 0.835
 starting CV of 0.833555, a gain of 0.001645; it did not meet that margin. This is below the
 planner's acceptance threshold, not evidence that an above-threshold proposal was discarded.
 
-Sources: [direct_auc_ablations.csv](../benchmarks/v2/direct_auc_ablations.csv),
+The legacy 7B result CSVs do not have a `planner_llm_seconds` aggregate column. Seed-0 run details
+do record proposal-level `llm_seconds`; the table sums those recorded durations per run. No
+equivalent saved attempt-level timing was found for seeds 1 and 2.
+
+| Dataset (seed 0) | Recorded proposal LLM time (s) |
+| --- | ---: |
+| [blood-transfusion-service-center](../benchmarks/v2/runs/blood-transfusion-service-center/0/autopilot_planner/run.json) | 145.980 |
+| [credit-approval](../benchmarks/v2/runs/credit-approval/0/autopilot_planner/run.json) | 0.267 |
+| [credit-g](../benchmarks/v2/runs/credit-g/0/autopilot_planner/run.json) | 0.265 |
+| [diabetes](../benchmarks/v2/runs/diabetes/0/autopilot_planner/run.json) | 0.213 |
+| [ilpd](../benchmarks/v2/runs/ilpd/0/autopilot_planner/run.json) | 155.752 |
+| [kc1](../benchmarks/v2/runs/kc1/0/autopilot_planner/run.json) | 198.824 |
+| [phoneme](../benchmarks/v2/runs/phoneme/0/autopilot_planner/run.json) | 0.220 |
+| [wdbc](../benchmarks/v2/runs/wdbc/0/autopilot_planner/run.json) | 0.217 |
+
+Sources: [results.csv](../benchmarks/v2/results.csv),
+[direct_auc_ablations.csv](../benchmarks/v2/direct_auc_ablations.csv),
 [time_ablations.csv](../benchmarks/v2/time_ablations.csv),
 [planner_diagnosis_check.csv](../benchmarks/v2/planner_diagnosis_check.csv),
-[results_planner_check.csv](../benchmarks/v2/results_planner_check.csv), and saved
-[planner run details](../benchmarks/v2/runs).
+[results_planner_check.csv](../benchmarks/v2/results_planner_check.csv).
 
 ### 7B vs 14B
 
@@ -161,5 +183,3 @@ LLM-time comparison here after the 14B benchmark.
 - The planner diagnosis check has only one seed (seed 0); it is not a three-seed planner analysis.
 - Stage I baseline results cover only the original eight datasets. The 19 CC18 additions have no
   frozen Stage I baseline comparison here.
-- The expanded-set AUC and 7-vs-26 memory-size exports are incomplete, as noted above; those
-  descriptive paired calculations should not be mistaken for completed significance analyses.
