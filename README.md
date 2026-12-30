@@ -477,6 +477,10 @@ default). The selected planner model, effective request timeout, and cumulative
 per-run LLM time are saved in the result row and `run.json`. An explicit
 request timeout may let an in-flight planner call finish after the planner
 budget; no new planner iteration starts once that budget is exhausted.
+`--planner-time-budget` independently sets the planner budget and defaults to
+the value of `--time-budget`, preserving existing behavior. Its effective value
+and normalized planner stop reason are recorded in the manifest, result row,
+and `run.json`.
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\run_benchmark_v2.py `
@@ -493,7 +497,8 @@ For the seed-0 14B planner comparison against the saved 7B check:
   --seeds 0 --methods autopilot_planner `
   --results-file benchmarks\v2\results_planner_14b.csv `
   --planner-model qwen2.5-coder:14b --llm-timeout 1800 `
-  --max-trials 20 --time-budget 900 --per-run-timeout 5400
+  --max-trials 20 --time-budget 900 --planner-time-budget 7200 `
+  --per-run-timeout 9000
 .\.venv\Scripts\python.exe scripts\diagnose_planner_v2.py `
   --results-file benchmarks\v2\results_planner_check.csv benchmarks\v2\results_planner_14b.csv `
   --output benchmarks\v2\planner_model_runs.csv `

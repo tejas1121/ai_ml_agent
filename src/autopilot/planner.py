@@ -89,6 +89,7 @@ def disabled_planner_details(warm_start_enabled: bool = False) -> dict[str, Any]
     return {
         "enabled": False,
         "status": "disabled",
+        "stop_reason_code": "disabled",
         "improved": False,
         "warm_start_enabled": warm_start_enabled,
         "attempts": [],
@@ -814,6 +815,7 @@ def _details(
     warm_start_suggestions: list[dict[str, Any]],
     llm_model: str | None,
     llm_timeout_seconds: float | None,
+    stop_reason_code: str,
     accepted_iteration: int | None,
 ) -> dict[str, Any]:
     count = len(attempts)
@@ -825,6 +827,7 @@ def _details(
         "enabled": True,
         "status": status,
         "reason": reason,
+        "stop_reason_code": stop_reason_code,
         "improved": improved,
         "starting_cv_score": starting_score,
         "final_cv_score": final_score,
@@ -1313,6 +1316,26 @@ def run_planner(
 
     improved = accepted_iteration is not None
     status = stop_status or ("improved" if improved else "completed")
+    if stop_status == "exhausted":
+        stop_reason_code = "exhausted"
+    elif stop_status == "stopped":
+        lowered_reason = stop_reason.lower()
+        if "duplicate proposals" in lowered_reason:
+            stop_reason_code = "duplicates"
+        elif "time budget" in lowered_reason:
+            stop_reason_code = "budget"
+        elif "unavailable" in lowered_reason:
+            stop_reason_code = "llm_unavailable"
+        else:
+            stop_reason_code = "stopped"
+    elif stop_status == "failed":
+        stop_reason_code = "error"
+    elif stop_status == "skipped" or iterations == 0:
+        stop_reason_code = "skipped"
+    elif iterations_used >= iterations:
+        stop_reason_code = "max_iterations"
+    else:
+        stop_reason_code = "completed"
     details = _details(
         status=status,
         reason=stop_reason,
@@ -1330,6 +1353,7 @@ def run_planner(
         warm_start_suggestions=warm_start_suggestions,
         llm_model=llm_model,
         llm_timeout_seconds=effective_llm_timeout,
+        stop_reason_code=stop_reason_code,
         accepted_iteration=accepted_iteration,
     )
     return PlannerOutcome(current.models, current.cv, details, accepted_iteration)

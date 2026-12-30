@@ -672,6 +672,29 @@ def test_run_planner_passes_model_and_timeout_to_llm_client(monkeypatch):
     assert constructor_args == {"model": model_name, "timeout": 1800}
     assert outcome.details["llm_model"] == model_name
     assert outcome.details["llm_timeout_seconds"] == 1800
+    assert outcome.details["stop_reason_code"] == "max_iterations"
+
+
+def test_planner_records_budget_stop_reason():
+    client = MockLLM([])
+    data, selected, initial, results = candidates()
+
+    outcome = planner.run_planner(
+        data,
+        selected,
+        initial,
+        results,
+        "test leaderboard summary",
+        [],
+        warm_start_enabled=False,
+        iterations=2,
+        time_budget=1e-12,
+        client=client,
+    )
+
+    assert client.calls == []
+    assert outcome.details["status"] == "stopped"
+    assert outcome.details["stop_reason_code"] == "budget"
 
 
 def test_explicit_llm_timeout_is_not_clipped_to_planner_remaining_time(tmp_path):
@@ -907,6 +930,7 @@ def test_planner_stops_after_three_non_consecutive_repeats(monkeypatch):
     assert len(client.calls) == 6
     assert [model.estimator.n_estimators for model in evaluated] == [200, 300, 400]
     assert outcome.details["status"] == "stopped"
+    assert outcome.details["stop_reason_code"] == "duplicates"
     assert "3 duplicate proposals" in outcome.details["reason"]
     reliability = outcome.details["reliability"]
     assert reliability["duplicate_proposals"] == 3
@@ -1228,6 +1252,7 @@ def test_planner_stops_cleanly_when_no_untried_values_remain(monkeypatch):
     assert len(client.calls) == len(evaluated) == 1  # no call once nothing is left
     assert statuses(outcome) == ["rejected"]
     assert outcome.details["status"] == "exhausted"
+    assert outcome.details["stop_reason_code"] == "exhausted"
     assert "no untried settings remain" in outcome.details["reason"]
     assert outcome.details["iterations_used"] == 1
     assert outcome.details["reliability"]["duplicate_proposals"] == 0
@@ -1242,6 +1267,7 @@ def test_exhausted_planner_makes_no_llm_call_and_reports_it(monkeypatch):
 
     assert client.calls == []
     assert outcome.details["status"] == "exhausted"
+    assert outcome.details["stop_reason_code"] == "exhausted"
     assert outcome.details["iterations_used"] == 0
     assert outcome.details["attempts"] == []
     assert outcome.details["reliability"]["no_op_rate"] == 0.0

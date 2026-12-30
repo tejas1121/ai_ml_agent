@@ -244,6 +244,7 @@ def test_smoke_results_isolate_run_details(monkeypatch, tmp_path: Path):
         "pass-123",
         "qwen2.5-coder:14b",
         1800,
+        7200,
     )
 
     assert "--run-details-dir" in captured["command"]
@@ -264,6 +265,15 @@ def test_smoke_results_isolate_run_details(monkeypatch, tmp_path: Path):
     assert captured["command"][
         captured["command"].index("--llm-timeout") + 1
     ] == "1800"
+    assert captured["command"][
+        captured["command"].index("--planner-time-budget") + 1
+    ] == "7200"
+
+
+def test_planner_time_budget_defaults_to_tuning_budget_or_accepts_override():
+    assert run_benchmark_v2._effective_planner_time_budget(900, None) == 900
+    assert run_benchmark_v2._effective_planner_time_budget(900, 7200) == 7200
+    assert run_benchmark_v2._effective_planner_time_budget(900, 0) is None
 
 
 def test_run_details_directory_is_scoped_to_results_file(
@@ -455,17 +465,19 @@ def test_planner_run_json_saves_full_planner_details(
             "enabled": True,
             "status": "stopped",
             "reason": "duplicate limit",
+            "stop_reason_code": "duplicates",
             "starting_cv_score": 0.82,
             "final_cv_score": 0.82,
             "llm_calls": 3,
-                "llm_model": "qwen2.5-coder:14b",
-                "llm_timeout_seconds": 1800,
+            "llm_model": "qwen2.5-coder:14b",
+            "llm_timeout_seconds": 1800,
+            "time_budget_seconds": 7200,
             "attempts": [{
                 "action": {"family": "catboost"},
                 "status": "duplicate",
                 "accepted": False,
                 "cv_score": 0.82,
-                    "llm_seconds": 2.5,
+                "llm_seconds": 2.5,
             }],
             "reliability": {"duplicate_rate": 0.333},
         }
@@ -508,6 +520,7 @@ def test_planner_run_json_saves_full_planner_details(
         benchmark_pass_id="pass-123",
         planner_model="qwen2.5-coder:14b",
         llm_timeout=1800,
+        planner_time_budget=7200,
     )
 
     assert result["status"] == "completed"
@@ -515,6 +528,10 @@ def test_planner_run_json_saves_full_planner_details(
     assert result["planner_llm_seconds"] == 2.5
     assert captured_search["planner_model"] == "qwen2.5-coder:14b"
     assert captured_search["planner_llm_timeout"] == 1800
+    assert captured_search["time_budget"] == 10
+    assert captured_search["planner_time_budget"] == 7200
+    assert result["planner_time_budget_seconds"] == 7200
+    assert result["planner_stop_reason"] == "duplicates"
     run_file = (
         output_dir
         / "runs"
@@ -533,6 +550,8 @@ def test_planner_run_json_saves_full_planner_details(
     assert details["planner_model"] == "qwen2.5-coder:14b"
     assert details["llm_timeout_seconds"] == 1800
     assert details["planner_llm_seconds"] == 2.5
+    assert details["planner_time_budget_seconds"] == 7200
+    assert details["planner_stop_reason"] == "duplicates"
 
 
 def test_old_pass1_header_is_upgraded_by_name(tmp_path: Path):

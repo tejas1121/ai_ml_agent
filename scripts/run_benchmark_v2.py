@@ -6,6 +6,7 @@ import argparse
 import csv
 from datetime import datetime
 import json
+import math
 import random
 import subprocess
 import sys
@@ -53,6 +54,8 @@ RESULT_COLUMNS = (
     "planner_duplicate_rate",
     "planner_model",
     "planner_llm_seconds",
+    "planner_time_budget_seconds",
+    "planner_stop_reason",
     "warm_memory_datasets",
     "warm_start_used",
     "warm_memory_skipped",
@@ -106,6 +109,15 @@ def _run_details_directory(results_path: str | Path) -> Path:
     if csv_path.parent.resolve() == OUTPUT_DIR.resolve():
         return OUTPUT_DIR / "runs" / csv_path.stem
     return csv_path.parent / "runs" / csv_path.stem
+
+
+def _effective_planner_time_budget(
+    time_budget: float | None,
+    planner_time_budget: float | None,
+) -> float | None:
+    if planner_time_budget is None:
+        return time_budget
+    return None if planner_time_budget == 0 else planner_time_budget
 
 
 def _legacy_run_details_directory(results_path: str | Path) -> Path:
@@ -262,6 +274,7 @@ def _write_manifest(
     methods: list[str],
     max_trials: int,
     time_budget: float | None,
+    planner_time_budget: float | None,
     per_run_timeout: float,
 ) -> None:
     llm = config["llm"]
@@ -276,6 +289,7 @@ def _write_manifest(
             "cv_folds": config["cv_folds"],
             "max_trials": max_trials,
             "time_budget": time_budget,
+            "planner_time_budget": planner_time_budget,
             "per_run_timeout": per_run_timeout,
             "llm_model": llm["model"],
         },
@@ -603,8 +617,13 @@ def _run_worker(
     benchmark_pass_id: str = "",
     planner_model: str = DEFAULT_PLANNER_MODEL,
     llm_timeout: float | None = None,
+    planner_time_budget: float | None = None,
 ) -> dict[str, Any]:
     config = _load_config(config_path) if config_path is not None else _load_config()
+    effective_planner_time_budget = _effective_planner_time_budget(
+        time_budget,
+        planner_time_budget,
+    )
     result: dict[str, Any] = {
         "dataset": dataset,
         "seed": seed,
@@ -617,6 +636,12 @@ def _run_worker(
         "planner_duplicate_rate": "",
         "planner_model": planner_model if method == "autopilot_planner" else "",
         "planner_llm_seconds": "",
+        "planner_time_budget_seconds": (
+            effective_planner_time_budget
+            if method == "autopilot_planner"
+            else ""
+        ),
+        "planner_stop_reason": "",
         "warm_memory_datasets": "",
         "warm_start_used": "",
         "warm_memory_skipped": "",
@@ -693,7 +718,7 @@ def _run_worker(
             warm_start_neighbor_seed=warm_neighbor_seed,
             planner=method == "autopilot_planner",
             planner_iterations=6,
-            planner_time_budget=time_budget,
+            planner_time_budget=effective_planner_time_budget,
             planner_model=planner_model,
             planner_llm_timeout=llm_timeout,
         )
@@ -723,6 +748,9 @@ def _run_worker(
         if method == "autopilot_planner":
             reliability = search.planner_details.get("reliability", {})
             planner_duplicate_rate = reliability.get("duplicate_rate", "")
+            planner_stop_reason = search.planner_details.get(
+                "stop_reason_code", ""
+            )
             planner_model = (
                 search.planner_details.get("llm_model") or planner_model
             )
@@ -742,6 +770,7 @@ def _run_worker(
         else:
             planner_llm_seconds = ""
             effective_llm_timeout = ""
+            planner_stop_reason = ""
 
         warm_start_used = ""
         if warm_start:
@@ -775,6 +804,8 @@ def _run_worker(
             "planner_model": planner_model if method == "autopilot_planner" else "",
             "planner_llm_seconds": planner_llm_seconds,
             "llm_timeout_seconds": effective_llm_timeout,
+            "planner_time_budget_seconds": effective_planner_time_budget,
+            "planner_stop_reason": planner_stop_reason,
             "tuning_stop_reason": tuning_stop_reason,
             "meta_features": search.meta_features,
             "memory_models": search.memory_models,
@@ -816,6 +847,12 @@ def _run_worker(
                 planner_model if method == "autopilot_planner" else ""
             ),
             planner_llm_seconds=planner_llm_seconds,
+            planner_time_budget_seconds=(
+                effective_planner_time_budget
+                if method == "autopilot_planner"
+                else ""
+            ),
+            planner_stop_reason=planner_stop_reason,
             warm_memory_datasets=json.dumps(warm_memory_datasets),
             warm_start_used=warm_start_used,
             warm_memory_skipped=json.dumps(warm_memory_skipped),
@@ -843,6 +880,7 @@ def _run_subprocess(
     benchmark_pass_id: str = "",
     planner_model: str = DEFAULT_PLANNER_MODEL,
     llm_timeout: float | None = None,
+    planner_time_budget: float | None = None,
 ) -> dict[str, Any]:
     command = [
         sys.executable,
@@ -865,6 +903,8 @@ def _run_subprocess(
         command.extend(["--config", str(config_path)])
     if llm_timeout is not None:
         command.extend(["--llm-timeout", str(llm_timeout)])
+    if planner_time_budget is not None:
+        command.extend(["--planner-time-budget", str(planner_time_budget)])
     if run_details_dir is not None:
         command.extend(["--run-details-dir", str(run_details_dir)])
     if memory_results_files:
@@ -905,6 +945,10 @@ def _run_subprocess(
         "planner_duplicate_rate": "",
         "planner_model": planner_model if method == "autopilot_planner" else "",
         "planner_llm_seconds": "",
+        "planner_time_budget_seconds": (
+            _effective_planner_time_budget(time_budget, planner_time_budget)
+        ) if method == "autopilot_planner" else "",
+        "planner_stop_reason": "",
         "warm_memory_datasets": "",
         "warm_start_used": "",
         "warm_memory_skipped": "",
@@ -958,6 +1002,14 @@ def main(argv: list[str] | None = None) -> int:
         help="LLM request timeout in seconds (default: configured LLM timeout)",
     )
     parser.add_argument(
+        "--planner-time-budget",
+        type=float,
+        help=(
+            "Planner-only time budget in seconds (default: inherit --time-budget; "
+            "0 means no limit)"
+        ),
+    )
+    parser.add_argument(
         "--rerun-completed",
         action="store_true",
         help="ignore existing completed rows and write to a separate results file",
@@ -978,6 +1030,11 @@ def main(argv: list[str] | None = None) -> int:
         ):
             parser.error("Worker mode requires dataset, seed and method")
         budget = arguments.time_budget if arguments.time_budget > 0 else None
+        if arguments.planner_time_budget is not None and (
+            not math.isfinite(arguments.planner_time_budget)
+            or arguments.planner_time_budget < 0
+        ):
+            parser.error("--planner-time-budget must be finite and non-negative")
         result = _run_worker(
             arguments.worker_dataset,
             arguments.worker_seed,
@@ -991,6 +1048,7 @@ def main(argv: list[str] | None = None) -> int:
             arguments.benchmark_pass_id,
             arguments.planner_model,
             arguments.llm_timeout,
+            arguments.planner_time_budget,
         )
         print(json.dumps(result))
         return 0
@@ -1000,6 +1058,15 @@ def main(argv: list[str] | None = None) -> int:
     seeds = arguments.seeds or config["seeds"]
     methods = arguments.methods or list(METHODS)
     budget = arguments.time_budget if arguments.time_budget > 0 else None
+    if arguments.planner_time_budget is not None and (
+        not math.isfinite(arguments.planner_time_budget)
+        or arguments.planner_time_budget < 0
+    ):
+        parser.error("--planner-time-budget must be finite and non-negative")
+    effective_planner_time_budget = _effective_planner_time_budget(
+        budget,
+        arguments.planner_time_budget,
+    )
     csv_path = (
         Path(arguments.results_file)
         if arguments.results_file
@@ -1050,6 +1117,7 @@ def main(argv: list[str] | None = None) -> int:
         methods,
         arguments.max_trials,
         budget,
+        effective_planner_time_budget,
         arguments.per_run_timeout,
     )
     finished = set() if arguments.rerun_completed else _read_finished(csv_path)
@@ -1080,6 +1148,7 @@ def main(argv: list[str] | None = None) -> int:
             benchmark_pass_id,
             arguments.planner_model,
             arguments.llm_timeout,
+            arguments.planner_time_budget,
         )
         _append_result(csv_path, result)
         print(

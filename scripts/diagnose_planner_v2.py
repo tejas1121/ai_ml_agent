@@ -165,6 +165,11 @@ def _diagnose_one(
         "test_auc": result_row.get("test_auc", details.get("test_auc", "")),
         "seconds": result_row.get("seconds", details.get("seconds", "")),
         "planner_seconds": planner.get("seconds", ""),
+        "planner_time_budget_seconds": planner.get(
+            "time_budget_seconds",
+            details.get("planner_time_budget_seconds", ""),
+        ),
+        "planner_stop_reason": planner.get("stop_reason_code", ""),
         "llm_seconds": (
             result_row.get("planner_llm_seconds") or attempt_llm_seconds
         ),
@@ -355,6 +360,8 @@ def main(argv: list[str] | None = None) -> int:
         "test_auc",
         "seconds",
         "planner_seconds",
+        "planner_time_budget_seconds",
+        "planner_stop_reason",
         "llm_seconds",
         "llm_calls",
         "bug_better_not_selected",
