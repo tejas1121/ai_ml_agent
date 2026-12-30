@@ -114,7 +114,7 @@ banknote-authentication seeds 0 and 1 (`no tuning improved`).
 
 Sources: [direct_auc_ablations.csv](../benchmarks/v2/direct_auc_ablations.csv),
 [warm_start_used_counts.csv](../benchmarks/v2/warm_start_used_counts.csv), and
-[results_cc18.csv](../benchmarks/v2/results_cc18.csv), and
+[results_cc18.csv](../benchmarks/v2/results_cc18.csv) and
 [timing_analysis/summary.md](../benchmarks/v2/timing_analysis/summary.md).
 
 ## 4. Runtime and pass fairness
@@ -151,31 +151,63 @@ acceptance margin was 0.002 CV points. For diabetes, the best proposal was 0.835
 starting CV of 0.833555, a gain of 0.001645; it did not meet that margin. This is below the
 planner's acceptance threshold, not evidence that an above-threshold proposal was discarded.
 
-The legacy 7B result CSVs do not have a `planner_llm_seconds` aggregate column. Seed-0 run details
-do record proposal-level `llm_seconds`; the table sums those recorded durations per run. No
-equivalent saved attempt-level timing was found for seeds 1 and 2.
+`planner_llm_seconds` is the sum of per-attempt `llm_seconds`: each attempt measures wall time
+around the LLM client call. The client returns immediately on a cache hit, so cached answers
+contribute only local cache-lookup time (typically a few hundredths of a second), not the
+original generation latency. The persistent cache key includes the model and prompt, so 14B
+does not reuse 7B answers ([cache key](../src/llm.py#L163),
+[cache-hit handling](../src/llm.py#L255),
+[planner timer](../src/autopilot/planner.py#L1049),
+[runner aggregation](../scripts/run_benchmark_v2.py#L757)).
 
-| Dataset (seed 0) | Recorded proposal LLM time (s) |
-| --- | ---: |
-| [blood-transfusion-service-center](../benchmarks/v2/runs/blood-transfusion-service-center/0/autopilot_planner/run.json) | 145.980 |
-| [credit-approval](../benchmarks/v2/runs/credit-approval/0/autopilot_planner/run.json) | 0.267 |
-| [credit-g](../benchmarks/v2/runs/credit-g/0/autopilot_planner/run.json) | 0.265 |
-| [diabetes](../benchmarks/v2/runs/diabetes/0/autopilot_planner/run.json) | 0.213 |
-| [ilpd](../benchmarks/v2/runs/ilpd/0/autopilot_planner/run.json) | 155.752 |
-| [kc1](../benchmarks/v2/runs/kc1/0/autopilot_planner/run.json) | 198.824 |
-| [phoneme](../benchmarks/v2/runs/phoneme/0/autopilot_planner/run.json) | 0.220 |
-| [wdbc](../benchmarks/v2/runs/wdbc/0/autopilot_planner/run.json) | 0.217 |
+The 7B planner-check details mark **37 of 49** proposal calls as cached. Since these checks used
+the same 7B model after the Phase 7 runs, this is consistent with reuse of Phase 7 cache entries;
+cache records do not identify the originating run, so individual hit provenance is not recorded.
+The 14B run had **6 of 50** cached calls, all on credit-g seed 0, from the 14B cache rather than
+the 7B cache.
 
-Sources: [results.csv](../benchmarks/v2/results.csv),
-[direct_auc_ablations.csv](../benchmarks/v2/direct_auc_ablations.csv),
-[time_ablations.csv](../benchmarks/v2/time_ablations.csv),
-[planner_diagnosis_check.csv](../benchmarks/v2/planner_diagnosis_check.csv),
-[results_planner_check.csv](../benchmarks/v2/results_planner_check.csv).
+| Dataset (seed 0) | Phase 7 7B full-run seconds | 7B check full-run seconds | 7B check `planner_llm_seconds` | 7B cached calls |
+| --- | ---: | ---: | ---: | ---: |
+| [blood-transfusion-service-center](../benchmarks/v2/runs/blood-transfusion-service-center/0/autopilot_planner/run.json) | 1018.350 | 296.729 | 145.980 | 3/6 |
+| [credit-approval](../benchmarks/v2/runs/credit-approval/0/autopilot_planner/run.json) | 388.077 | 205.954 | 0.267 | 6/6 |
+| [credit-g](../benchmarks/v2/runs/credit-g/0/autopilot_planner/run.json) | 379.115 | 221.044 | 0.265 | 6/6 |
+| [diabetes](../benchmarks/v2/runs/diabetes/0/autopilot_planner/run.json) | 441.140 | 215.493 | 0.213 | 6/6 |
+| [ilpd](../benchmarks/v2/runs/ilpd/0/autopilot_planner/run.json) | 1106.171 | 451.894 | 155.752 | 2/6 |
+| [kc1](../benchmarks/v2/runs/kc1/0/autopilot_planner/run.json) | 1121.714 | 639.947 | 198.824 | 2/7 |
+| [phoneme](../benchmarks/v2/runs/phoneme/0/autopilot_planner/run.json) | 528.556 | 464.991 | 0.220 | 6/6 |
+| [wdbc](../benchmarks/v2/runs/wdbc/0/autopilot_planner/run.json) | 380.917 | 182.063 | 0.217 | 6/6 |
+
+The Phase 7 7B full-run times above are from `results.csv` and predate the planner-check cache
+hits. Their mean is 670.505 s; the cache-affected 7B check mean is 334.764 s. Do not treat the
+check's shorter wall or LLM times as a fair 7B-vs-14B speed comparison.
 
 ### 7B vs 14B
 
-Not yet run. Add the paired proposal, duplicate, accepted-improvement, final-AUC, runtime, and
-LLM-time comparison here after the 14B benchmark.
+The comparison covers the same 8 datasets at seed 0. Counts are totals across 8 runs; other
+values are means. Test AUC matched on all 8 pairs.
+
+| Metric | qwen2.5-coder:7b | qwen2.5-coder:14b |
+| --- | ---: | ---: |
+| Proposals (total; mean/run) | 49; 6.125 | 50; 6.250 |
+| Distinct proposals (total; mean/run) | 47; 5.875 | 48; 6.000 |
+| Duplicates (total; mean/run) | 2; 0.250 | 2; 0.250 |
+| Starting CV | 0.831889 | 0.831889 |
+| Best proposal CV | 0.824820 | 0.829739 |
+| Best proposal CV minus starting CV | -0.007068 | -0.002150 |
+| Accepted improvements (total) | 0 | 0 |
+| Mean test AUC (identical on 8/8 pairs) | 0.871667 | 0.871667 |
+| Mean full-run runtime (s) | 334.764 | 2784.780 |
+| Mean `planner_llm_seconds` (s) | 62.717 | 2571.441 |
+
+The LLM-time means are cache-affected as described above; 7B had 37/49 cached calls and 14B
+had 6/50. The 14B wall and LLM times are therefore not a clean model-speed comparison.
+
+Sources: [planner_model_comparison.csv](../benchmarks/v2/planner_model_comparison.csv),
+[planner_model_runs.csv](../benchmarks/v2/planner_model_runs.csv),
+[results.csv](../benchmarks/v2/results.csv),
+[results_planner_check.csv](../benchmarks/v2/results_planner_check.csv), and
+[results_planner_14b.csv](../benchmarks/v2/results_planner_14b.csv) and
+[14B run details](../benchmarks/v2/runs/results_planner_14b).
 
 ## 6. Limitations
 
@@ -186,3 +218,5 @@ LLM-time comparison here after the 14B benchmark.
 - The planner diagnosis check has only one seed (seed 0); it is not a three-seed planner analysis.
 - Stage I baseline results cover only the original eight datasets. The 19 CC18 additions have no
   frozen Stage I baseline comparison here.
+- The 7B-vs-14B planner comparison has one seed over 8 datasets; 14B ran 79% on CPU, and 32B did
+  not fit in RAM.
