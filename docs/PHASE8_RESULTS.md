@@ -20,10 +20,13 @@ train/test splits with the listed seeds.
 | --- | ---: |
 | Phase 7 autopilot results vs rerun | 24/24 |
 | Phase 7 autopilot results vs ablation autopilot rows | 24/24 |
+| Latest completed Phase 7 autopilot_warm rows vs ablation autopilot_warm rows | 24/24 |
 
-`results.csv` contains 48 warm rows while `results_ablation.csv` contains 24, so those rows are
-not a 48-run one-to-one reproducibility check. CV-AUC was checked and matched exactly in the two
-24-run comparisons above.
+The 48 warm rows in `results.csv` comprise 24 failed rows from the initial warm-start bug and 24
+completed rows. Comparing the latest completed row per `(dataset, seed)` with the completed warm
+rows in `results_ablation.csv` matched test-AUC and CV-AUC exactly in 24/24 pairs. Together with
+the 24/24 autopilot ablation comparison, the paired ablation reproducibility total is 48/48.
+CV-AUC was checked and matched exactly in all listed comparisons.
 
 Sources: [results.csv](../benchmarks/v2/results.csv),
 [results_rerun.csv](../benchmarks/v2/results_rerun.csv), and
